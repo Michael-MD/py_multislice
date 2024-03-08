@@ -2022,8 +2022,8 @@ def EFSTEM_MS(
     # build up all ionization sites based on tiling
     coords_single_cell = structure.atoms[mask][:, :3]
     coords = []
-    for i in range(0,tiling[0]+1):
-        for j in range(0,tiling[1]+1):
+    for i in range(0,tiling[0]):
+        for j in range(0,tiling[1]):
             for coord in coords_single_cell:
                 coords.append([coord[0] + i, coord[1]+j, coord[2]])
         
@@ -2299,8 +2299,8 @@ def EFSTEM_S(
         # build up all ionization sites based on tiling
         coords_single_cell = structure.atoms[mask][:, :3]
         ionization_sites = []
-        for i in range(0,tiling[0]+1):
-            for j in range(0,tiling[1]+1):
+        for i in range(0,tiling[0]):
+            for j in range(0,tiling[1]):
                 for coord in coords_single_cell:
                     ionization_sites.append([coord[0] + i, coord[1]+j, coord[2]])
         

@@ -2022,8 +2022,8 @@ def EFSTEM_MS(
     # build up all ionization sites based on tiling
     coords_single_cell = structure.atoms[mask][:, :3]
     coords = []
-    for i in range(0,tiling[0]):
-        for j in range(0,tiling[1]):
+    for i in range(0,tiling[0]+1):
+        for j in range(0,tiling[1]+1):
             for coord in coords_single_cell:
                 coords.append([coord[0] + i, coord[1]+j, coord[2]])
         
@@ -2138,6 +2138,7 @@ def EFSTEM_S(
     batch_size=3,
     S_offset=False,
     yield_single_layer=False,
+    ionization_sites=None,
 ):
     """
     Perform an elemental mapping energy-filtered STEM (EFSTEM) simulation using
@@ -2287,24 +2288,25 @@ def EFSTEM_S(
     # Convert thicknesses to number of unit cells
     nslices = np.ceil(thicknesses / structure.unitcell[2]).astype(int)
 
-    # Get the coordinates of the target atoms in a unit cell
-    mask = structure.atoms[:, 3] == Ztarget
-    # if structure.ionization_flags is not None:
-    #     mask = np.logical_and(structure.ionization_flags, mask)
+    if ionization_sites is None:
+        # Get the coordinates of the target atoms in a unit cell
+        mask = structure.atoms[:, 3] == Ztarget
+        # if structure.ionization_flags is not None:
+        #     mask = np.logical_and(structure.ionization_flags, mask)
 
-    # Adjust fractional coordinates for tiling of unit cell
-    # coords = structure.atoms[mask][:, :3] / np.asarray(tiling + [1])
-    # build up all ionization sites based on tiling
-    coords_single_cell = structure.atoms[mask][:, :3]
-    ionization_sites = []
-    for i in range(0,tiling[0]):
-        for j in range(0,tiling[1]):
-            for coord in coords_single_cell:
-                ionization_sites.append([coord[0] + i, coord[1]+j, coord[2]])
-    
-    ionization_sites = np.array(ionization_sites)
-    ionization_sites[:,0] /= tiling[0]
-    ionization_sites[:,1] /= tiling[1]
+        # Adjust fractional coordinates for tiling of unit cell
+        # coords = structure.atoms[mask][:, :3] / np.asarray(tiling + [1])
+        # build up all ionization sites based on tiling
+        coords_single_cell = structure.atoms[mask][:, :3]
+        ionization_sites = []
+        for i in range(0,tiling[0]+1):
+            for j in range(0,tiling[1]+1):
+                for coord in coords_single_cell:
+                    ionization_sites.append([coord[0] + i, coord[1]+j, coord[2]])
+        
+        ionization_sites = np.array(ionization_sites)
+        ionization_sites[:,0] /= tiling[0]
+        ionization_sites[:,1] /= tiling[1]
 
 
     if Hn0 is None:
@@ -2592,6 +2594,71 @@ def EFRC_S(
 
     return np.sum(efrc_output, axis=(-2,-1))
 
+
+def RC_S(
+    tilts,
+    tilt_units_individual="mrad",
+    showProgress=False,
+    **kwargs,
+):
+    """
+    Elastic rocking curves using S-matrices
+
+    Parameters
+    ----------
+    tilts: array_like, optional
+        The set of tilts to be included in the final image.
+    tilt_units_individual : string, optional
+        Units of beam tilt, can be 'mrad','pixels' or 'invA'. This is not
+        to be confused with the units used to tilt the entire tilts wave field
+        which is passed into the EFSTEM function.
+    kwargs:
+        Directly passed into EFSTEM_S i.e. everything passed to EFSTEM must be specified as 
+        a kwarg.
+    Returns
+    -------
+    result : (scan_posns, Y,X) array_like
+        Single image with various tilts.
+    """
+    tdisable, tqdm = tqdm_handler(showProgress)
+    tilt_max_x, tilt_max_y, _ = tilts.shape
+
+    # Calculate grid size in Angstrom
+    rsize = np.zeros(3)
+    rsize[:3] = kwargs['structure'].unitcell[:3]
+    rsize[:2] *= np.asarray(kwargs['tiling'])
+
+    # Generate set of tilted plane waves
+    probes_tilted = torch.empty([*tilts.shape[0:2], *kwargs['gridshape']], dtype=torch.cfloat)
+    for i in tqdm(range(tilt_max_x), desc="Making shifted probes: "):
+            for j in range(tilt_max_y):
+                probes_tilted[i,j] = torch.from_numpy(
+                                        plane_wave_illumination(
+                                                kwargs['gridshape'], 
+                                                rsize, 
+                                                kwargs['eV'], 
+                                                tilt=tilts[i, j], 
+                                                tilt_units=tilt_units_individual, 
+                                                qspace=True,
+                                            )
+                                        )
+
+    # Everything gets passed to EFSTEM_S except we replace the probes_shited
+    # with the tilted planewaves.
+    kwargs['probes_shifted'] = probes_tilted
+    # Pass in a single ionization site and single unity Hn0 so that this effectively becomes 
+    # an elastic calculation using S-matrices.
+    kwargs['ionization_sites'] = np.asarray([[0,0,0]])
+    kwargs['Hn0'] = [np.ones(kwargs['gridshape'])]
+
+    efrc_output = EFSTEM_S(
+        **kwargs,
+    )
+
+    # EFSTEM_S will return a diffraction patter for each tilt. We want a bucket
+    # detector.
+    print(efrc_output)
+    return np.sum(efrc_output, axis=(-2,-1))
 
 def CoM(
     STEM_images,

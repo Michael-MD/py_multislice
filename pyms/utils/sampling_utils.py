@@ -2,10 +2,11 @@
 General functions for generating and finding trends in large data sets obtained through py_multislice
 """
 
+
 import numpy as np
 import matplotlib.pyplot as plt
 from multiprocessing import Process
-
+import pickle
 
 def store_result(func):
 	# stores return of func
@@ -19,6 +20,18 @@ def store_result(func):
 
 		return x
 	return f
+
+def save_as_pkl(filename, data):
+	file = open(filename+'.pkl', 'wb')
+	pickle.dump(data, file)
+	file.close()
+
+def load_pkl(filename):
+	file = open(filename+'.pkl', 'rb')
+	data = pickle.load(file)
+	file.close()
+
+	return data
 
 def probe_parameter_space_multiprocessing(func, *args, **kwargs):
 	""" 
@@ -69,6 +82,12 @@ def probe_parameter_space(func, *args, **kwargs):
 	e.g. ['Z', np.linspace(1,20,20,dtype=int)] will draw samples for Z=1 to Z=20.
 	**kwargs: inputs to func
 	"""
+
+	# Incorporate variying arguements into kwargs list, since we only want
+	# to include the key, the value is set to anything.
+	for arg in args:
+		kwargs[arg[0]] = 1
+
 	try:
 		function_return_type = func.__annotations__["return"]
 	except:
@@ -77,7 +96,7 @@ def probe_parameter_space(func, *args, **kwargs):
 	parameters_grid_eval = np.empty(
 			list(sum([arg[1].shape for arg in args], ()))
 		, dtype=function_return_type)
-	parameters_grid = np.empty(parameters_grid_eval.shape, dtype=np.ndarray)
+	parameters_grid = np.empty((*parameters_grid_eval.shape, len(args)), dtype=float)
 
 	"""
 	The following loops iterates the parameters_grid_eval positions,
@@ -92,8 +111,10 @@ def probe_parameter_space(func, *args, **kwargs):
 			kwargs[args[i][0]] = args[i][1][var]	# change kwargs depending on slot in parameters_grid_eval we are interested in
 		parameters_grid_eval[ind] = func(**kwargs)
 		parameters_grid[ind] = params
+		# if save_file is not None:
+			# save_as_pkl(save_file, [parameters_grid, parameters_grid_eval])
 
-	return parameters_grid,parameters_grid_eval
+	return parameters_grid, parameters_grid_eval
 
 # @store_result
 def parameter_space_best_fit(parameters_grid, parameters_grid_eval, f_model, x0):
@@ -115,26 +136,21 @@ def parameter_space_best_fit(parameters_grid, parameters_grid_eval, f_model, x0)
 	from scipy.optimize import minimize
 	return minimize(e, x0)
 
-def plot_parameter_space(parameters_grid, parameters_grid_eval,**kwargs):
-	"""
-	Provide parameters which will remain fixed and plot with every compination which 
-	will vary is plotted. If one parameter is varied 1d plots are returned, if two parameters 
-	varied then 2d plots returned.
-	"""
-	...
-	# for kwargs
-
-
-
 
 
 def mosaic(func,*args, **kwargs):
 	"""
-	creates mosaic based on two parameters with each tile of the mosaic corresponding to a
-	number of unit cells. 
+	creates mosaic based on two func which takes in two parameters and their range and 
+	plots. Every combination is passed to func. 
+	func is expected to output the same sized 2d array every time.
 	"""
 	if len(args) != 2:
 		raise AttributeError('Two parameters must be specified to build a mosiac')
+
+	# Incorporate variying arguements into kwargs list, since we only want
+	# to include the key, the value is set to anything.
+	kwargs[args[0][0]] = 1
+	kwargs[args[1][0]] = 1
 
 	# specify return type explicitly
 	def tile_sample(**kwargs) -> np.ndarray:
@@ -166,3 +182,64 @@ def mosaic(func,*args, **kwargs):
 
 	return fig, ax, im
 
+
+
+def mosaic_grid(parameters_grid, parameters_grid_eval, param_1=None, param_2=None, p1ind=None, p2ind=None):
+# def mosaic_grid(parameters_grid, parameters_grid_eval, args**kwargs):
+	"""
+	One can pass in parameters_grid and parameters_grid_eval which is a
+	2d grid containing a set of sampled data and provide the set of values
+	to the plotted. If none are specified then all parameter combinations are
+	included in the tableau.
+	"""
+	...
+	# Find indices of parameters 1 and 2
+	# ind_count = 0
+	# for i, v in enumerate(kwargs.values()):
+	# 	if isinstance(v, list):
+	# 		if ind_count == 0:
+	# 			p1ind = i
+	# 			param_1 = v
+	# 		else:
+	# 			p2ind = i
+	# 			param_2 = v
+			
+	# 		ind_count += 1
+
+
+	# if ind_count != 2:
+	# 	raise Exception("Two parameters need to be variable.")
+
+
+	# # Filter out of parameters_grid and parameters_grid_eval values not in param_1 and param_2.
+	# # Get paramaters from grid
+	# # p1 = np.asarray(parameters_grid)[...,0]
+	# # p2 = np.asarray(parameters_grid)[...,1]
+
+	# # # Create mask which excludes values not in param lists
+	# # mask = np.asarray(p1.shape, dtype=bool)
+	# # for ind, _ in np.ndenumerate(parameters_grid_eval):
+	# # 	mask[ind] = (p1[ind] in param_1) and (p2[ind] in param_2)
+
+	# # If no range of values is specified then include everything
+	# # if param_1[1] is None:
+	# # 	param_1[1] = p1[:,0]
+
+	# # if param_2[1] is None:
+	# # 	param_2[1] = p2[0,:]
+
+	# # Pass in the filtered dataset to mosaic as usual
+	# def f(**kwargs) -> np.ndarray:
+	# 	in1 = kwargs[param_1[0]]
+	# 	in2 = kwargs[param_2[0]]
+	# 	# Get mask to extract single value
+	# 	# mask = np.logical_and(p1 == in1, p2 == in2)
+	# 	return parameters_grid_eval[mask][0]
+
+
+	# return mosaic(
+	# 			f,
+	# 			param_1,
+	# 			param_2,
+	# 			**kwargs,
+	# 		)

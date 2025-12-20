@@ -44,6 +44,65 @@ def broadcast_from_unmeshed(coords):
     return [np.broadcast_to(a.reshape(rr), pixels) for a, rr in zip(coords, R)]
 
 
+# def broadcast_from_unmeshed(coords, is_torch=False):
+#     """
+#     For an unmeshed set of coordinates broadcast to a meshed ND array.
+#     Works with both NumPy arrays and PyTorch tensors.
+
+#     Parameters
+#     ----------
+#     coords : list of 1D arrays
+#         List of 1D coordinate arrays (NumPy or PyTorch)
+
+#     Returns
+#     -------
+#     meshed : list of N-D arrays
+#         Broadcasted coordinate arrays
+
+#     Examples
+#     --------
+#     >>> broadcast_from_unmeshed([np.arange(5),np.arange(6)])
+#     [array([[0, 0, 0, 0, 0, 0],
+#        [1, 1, 1, 1, 1, 1],
+#        [2, 2, 2, 2, 2, 2],
+#        [3, 3, 3, 3, 3, 3],
+#        [4, 4, 4, 4, 4, 4]]), array([[0, 1, 2, 3, 4, 5],
+#        [0, 1, 2, 3, 4, 5],
+#        [0, 1, 2, 3, 4, 5],
+#        [0, 1, 2, 3, 4, 5],
+#        [0, 1, 2, 3, 4, 5]])]
+#     """
+#     # Detect if we're working with PyTorch tensors
+#     # is_torch = isinstance(coords[0], torch.Tensor)
+    
+#     N = len(coords)
+#     pixels = [a.shape[0] for a in coords]
+
+#     if is_torch:
+#         # PyTorch version
+#         # Broadcasting patterns
+#         ones = torch.ones((N, N), dtype=torch.long)
+#         diag_pixels = torch.diag(torch.tensor(pixels, dtype=torch.long))
+#         eye = torch.eye(N, dtype=torch.long)
+#         R = ones + diag_pixels - eye
+        
+#         # Broadcast unmeshed grids
+#         result = []
+#         for a, rr in zip(coords, R):
+#             # Convert reshape dimensions to list for PyTorch
+#             reshape_dims = rr.tolist()
+#             result.append(a.reshape(reshape_dims).expand(pixels))
+#         return result
+#     else:
+#         # NumPy version (original implementation)
+#         # Broadcasting patterns
+#         R = np.ones((N, N), dtype=np.int16) + np.diag(pixels) - np.eye(N, dtype=np.int16)
+        
+#         # Broadcast unmeshed grids
+#         return [np.broadcast_to(a.reshape(rr), pixels) for a, rr in zip(coords, R)]
+
+
+
 def r_space_array(pixels, gridsize, meshed=True):
     """
     Return the appropriately scaled ND real space coordinates.
@@ -95,12 +154,76 @@ def q_space_array(pixels, gridsize, meshed=True):
     # N is the dimensionality of grid
     N = len(pixels)
 
-    qspace = [np.fft.fftfreq(pixels[i], d=gridsize[i] / pixels[i]) for i in range(N)]
+    qspace = [np.fft.fftfreq(pixels[i], d=float(gridsize[i] / pixels[i])) for i in range(N)]
     # At this point we can return the arrays without broadcasting
     if meshed:
         return broadcast_from_unmeshed(qspace)
     else:
         return qspace
+
+# def q_space_array(pixels, gridsize, meshed=True):
+#     """
+#     Return the appropriately scaled 2D reciprocal space coordinates.
+#     Returns output in the same format as input (NumPy or PyTorch).
+
+#     Parameters
+#     ----------
+#     pixels : (N,) array_like
+#         Pixels in each dimension of a ND array. Can be list, NumPy array, or PyTorch tensor.
+#     gridsize : (N,) array_like
+#         Dimensions of the array in real space units. Can be list, NumPy array, or PyTorch tensor.
+#     meshed : bool, optional
+#         Option to output dense meshed grid (True) or output unbroadcasted
+#         arrays (False)
+
+#     Returns
+#     -------
+#     qspace : list of arrays or meshed grid
+#         If meshed=False: list of 1D arrays (NumPy or PyTorch depending on input)
+#         If meshed=True: broadcasted N-D grid (NumPy or PyTorch depending on input)
+#     """
+#     # Detect input type
+#     is_torch = isinstance(pixels, torch.Tensor) or isinstance(gridsize, torch.Tensor)
+    
+#     # Convert to appropriate type for processing
+#     if is_torch:
+#         if not isinstance(pixels, torch.Tensor):
+#             pixels = torch.as_tensor(pixels)
+#         if not isinstance(gridsize, torch.Tensor):
+#             gridsize = torch.as_tensor(gridsize)
+        
+#         # Ensure same device
+#         device = pixels.device if isinstance(pixels, torch.Tensor) else gridsize.device
+#         pixels = pixels.to(device)
+#         gridsize = gridsize.to(device)
+#         dtype = pixels.dtype if pixels.dtype in [torch.float32, torch.float64] else torch.float32
+#     else:
+#         pixels = np.asarray(pixels)
+#         gridsize = np.asarray(gridsize)
+    
+#     # N is the dimensionality of grid
+#     N = len(pixels)
+    
+#     if is_torch:
+#         # PyTorch version
+#         qspace = []
+#         for i in range(N):
+#             n = pixels[i].long().item()
+#             d = (gridsize[i] / pixels[i]).item()
+            
+#             # Create frequency array manually (torch doesn't have fftfreq)
+#             freq = torch.fft.fftfreq(n, d=d, device=device, dtype=dtype)
+#             qspace.append(freq)
+#     else:
+#         # NumPy version
+#         qspace = [np.fft.fftfreq(int(pixels[i]), d=gridsize[i] / pixels[i]) for i in range(N)]
+    
+#     # Return unmeshed or meshed grid
+#     if meshed:
+#         return broadcast_from_unmeshed(qspace, is_torch=is_torch)
+#     else:
+#         return qspace
+
 
 
 def crop_window_to_flattened_indices(indices, shape):

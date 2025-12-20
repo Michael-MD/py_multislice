@@ -15,6 +15,7 @@ from os.path import splitext
 from .atomic_scattering_params import e_scattering_factors, atomic_symbol, e_scattering_factors_WK, EELS_EDX_1s_data,EELS_EDX_2s_data,EELS_EDX_2p_data
 from .Probe import wavev, relativistic_mass_correction
 from .utils.numpy_utils import q_space_array, ensure_array
+from scipy.integrate import quad
 from .utils.torch_utils import (
     sinc,
     get_device,
@@ -1153,7 +1154,7 @@ class structure:
         tiling=[1, 1],
         fractional_occupancy=True,
         sinc_deconvolution=True,
-        bandwidthlimit=0.2,
+        bandwidthlimit=None,
         device=None,
         dtype=torch.float32,
         qspace_out=True,
@@ -1335,7 +1336,7 @@ class structure:
         Veff = torch.zeros((len(signal_list), nsubslices, *pixels_), device=device, dtype=realdtype)
 
         for idx,signal in enumerate(signal_list):
-            if signal["signal"]!="ADF":
+            if signal["signal"]=="EELS" or signal["signal"]=="EDX":
                 EELS_EDX_params = get_EELS_EDX_params(signal)
 
                 feff = np.zeros((nelements, nsubslices, *pixels_))
@@ -1346,7 +1347,7 @@ class structure:
                     feff_temp = calculate_EELS_EDX_scattering_factors(psize,gsize,EELS_EDX_params,element[1],eV)
                     feff[ielement,:,:,:] = np.repeat(feff_temp[np.newaxis,:,:],nsubslices,axis=0)
 
-        # Convolve with electron scattering factors using Fourier convolution theorem
+                # Convolve with electron scattering factors using Fourier convolution theorem
                 Veff_set = P * (
                     torch.from_numpy(feff[..., :pp])
                     .view(nelements, nsubslices, pixels_[0], pp)
@@ -1355,17 +1356,56 @@ class structure:
 
                 norm = np.prod(pixels_) / np.prod(self.unitcell[:2]) / np.prod(tiling) # Note: factor of no. pixels here compensates the division by same in irfft2
 
-        # Add different elements atoms together
+                # Add different elements atoms together
                 Veff_single = norm * torch.sum(Veff_set, dim=0) # Note torch.sum squeezes, so Veff_single is now (nsublices,npy,npx_reduced)
 
-        # Apply bandwidth limit to remove high frequency numerical artefacts
+                # Apply bandwidth limit to remove high frequency numerical artefacts
                 if bandwidthlimit is not None:
                     Veff_single = bandwidth_limit_array_torch(Veff_single, limit=1, soft=bandwidthlimit, rfft=True)
 
                 Veff[idx,:,:,:] = torch.fft.irfft2(Veff_single, s=pixels_)
 
+            elif signal["signal"]=="ADF" or signal["signal"]=="ABF" or signal["signal"]=="BF":
+                # Pull out parameters
+                theta_inner = signal.get("theta_inner", 0.0)
+                theta_outer = signal.get("theta_outer", np.pi)
+                feff = np.zeros((nelements, nsubslices, *pixels_))
+
+                # Create the reciprocal space grid gsq for the pixel array
+                gy, gx = q_space_array(pixels_, gsize, meshed=True)
+                # gy, gx = np.meshgrid(
+                #     np.fft.fftfreq(pixels_[0], d=self.unitcell[0] / pixels_[0] / tiling_[0]),
+                #     np.fft.fftfreq(pixels_[1], d=self.unitcell[1] / pixels_[1] / tiling_[1]),
+                #     indexing="ij"
+                # )
+                gsq = gx**2 + gy**2
+
+                for ielement, element in enumerate(elements_dwf):
+                    Z = int(element[0])
+                    dwf = element[1]
+
+                    # Compute the TDS scattering factor with angle limits
+                    fe_temp = electron_tds_scattering_factor(Z, gsq, dwf, eV, theta_inner, theta_outer)
+                    feff[ielement, :, :, :] = np.repeat(fe_temp[np.newaxis, :, :], nsubslices, axis=0)
+
+                # Convolve with the FFT of the structure
+                Veff_set = P * (
+                    torch.from_numpy(feff[..., :pp])
+                    .view(nelements, nsubslices, pixels_[0], pp)
+                    .to(device)
+                )
+
+                norm = np.prod(pixels_) / np.prod(self.unitcell[:2]) / np.prod(tiling)
+                Veff_single = norm * torch.sum(Veff_set, dim=0)
+
+                if bandwidthlimit is not None:
+                    Veff_single = bandwidth_limit_array_torch(
+                        Veff_single, limit=1, soft=bandwidthlimit, rfft=True
+                    )
+
+                Veff[idx, :, :, :] = torch.fft.irfft2(Veff_single, s=pixels_)
             else:
-                print('ADF currently unavailable.')                
+                print('Requested signal unavailable.')                
 
         # # Convolve with electron scattering factors using Fourier convolution theorem
         #         Veff_set = P * (
@@ -2453,6 +2493,137 @@ def get_EELS_EDX_params(itransition_map):
 
 
     return params
+
+
+def electron_tds_scattering_factor(Z, gsq, dwf, eV, theta_inner=0, theta_outer=np.pi):
+    """
+    Calculate the electron TDS scattering factor for atom with atomic number Z and temperature factor dwf.
+
+    Parameters
+    ----------
+    Z : int
+        Atomic number of atom of interest.
+    gsq : float or array_like
+        Reciprocal space value(s) in Angstrom squared at which to evaluate the
+        electron scattering factor.
+    dwf : temperature factor in mean square (ums) units
+    eV : float
+        Probe accelerating voltage in electron-volts
+    """
+    from pyms import tqdm_handler
+
+    #Thesis: Since f_TDS(g) is rotationally symmetric, it's faster to calculate in 1D 
+    #        and interpolate to 2D than it is to calculate in 2D
+    from scipy import interpolate
+
+    showProgress = True
+    tdisable, tqdm = tqdm_handler(showProgress)
+
+    modg = np.sqrt(gsq)
+
+    gmax = np.max(modg)
+
+    #N1d = max(gsq.shape)
+    g1d = np.arange(0, gmax, 0.1)
+#    g1d=np.array([0,0.05,0.1,0.15,0.2,0.25,0.3,0.4,0.5,0.7,1.0,2.0,4.0,8.0,12.0,20.0])
+    N1d = np.size(g1d)
+
+    # Initialise scattering factor array
+    fe_TDS_1D = np.zeros(N1d, dtype=float)
+
+    # Planck's constant in kg Angstrom/s
+    h = 6.62607004e-24
+    # Electron rest mass in kg
+    me = 9.10938356e-31
+    # Electron charge in Coulomb
+    qe = 1.60217662e-19
+    # Electron wave number (reciprocal of wavelength) in Angstrom
+    k0 = wavev(eV)
+    # Relativistic electron mass correction
+    gamma = relativistic_mass_correction(eV)
+
+    abs_tol = 1e-3
+    rel_tol = 1e-3
+    for ig in tqdm(range(N1d), desc="Calculating TDS scattering factors", disable=tdisable):
+        fe_TDS_1D[ig], err = quad(tds_calc_theta, theta_inner, theta_outer, args=(k0,g1d[ig],Z,dwf,abs_tol,rel_tol), epsabs=abs_tol, epsrel=rel_tol)
+
+    # # ================= Start Faster version =================
+    # theta_array = np.linspace(theta_inner, theta_outer, 50)
+    # phi_array = np.linspace(0, np.pi, 50)
+    # for ig in tqdm(range(N1d), desc="Calculating TDS scattering factors", disable=tdisable):
+    #     integrand_theta = [tds_calc_theta_fast(theta, k0, g1d[ig], Z, dwf, phi_array) for theta in theta_array]
+    #     fe_TDS_1D[ig] = np.trapz(integrand_theta, theta_array)
+    # # ================= End Faster version =================
+
+    # Note: 1/Vc factor missing relative to Fortran version -- this is handled elsewhere
+    # Multiply by gamma -- there are two scattering factors to be corrected, but one happens later via interaction constant
+    # V'_g = mu'_g  / (2*interaction_constant) ?!?!?
+    fe_TDS_1D = fe_TDS_1D * gamma**2 * (h ** 2 * k0 / (4 * np.pi * me * gamma * qe))
+    # interaction constant = 2 * np.pi * gamma * me * qe / k0 / h / h
+
+    # Interpolate onto 2D grid
+    tck = interpolate.splrep(g1d,fe_TDS_1D, s=0)
+    fe_TDS = interpolate.splev(modg, tck, der=0)
+
+    return fe_TDS * (2 * interaction_constant(eV))
+
+# #  ================ Start Faster Counterparts ================ 
+# def tds_calc_phi_array(phi_array, k0, g, qz, st, Z, dwf):
+#     qx = k0 * st * np.cos(phi_array)
+#     qy = k0 * st * np.sin(phi_array)
+
+#     q1_sq = qx**2 + qy**2 + qz**2
+#     q2_sq = (qx - g)**2 + qy**2 + qz**2
+#     gsq = g**2
+
+#     f1 = electron_scattering_factor(Z, q1_sq, units="A")
+#     f2 = electron_scattering_factor(Z, q2_sq, units="A")
+
+#     dwfA = np.exp(-2 * np.pi**2 * dwf * gsq)
+#     dwfB = np.exp(-2 * np.pi**2 * dwf * (q1_sq + q2_sq))
+
+#     return f1 * f2 * (dwfA - dwfB)
+
+# def tds_calc_theta_fast(theta, k0, g, Z, dwf, phi_array):
+#     st = np.sin(theta)
+#     ct = np.cos(theta)
+#     qz = k0 * ct - k0
+
+#     integrand_phi = tds_calc_phi_array(phi_array, k0, g, qz, st, Z, dwf)
+#     integral_phi = np.trapz(integrand_phi, phi_array)  # Trapezoidal integration over phi
+
+#     return 2 * integral_phi * st
+# #  ================ End Faster Counterparts ================
+
+def tds_calc_theta(theta,k0,g,Z,dwf,abs_tol,rel_tol):
+
+    st = np.sin(theta)
+    ct = np.cos(theta)
+    qz = k0*ct - k0
+
+    total_one, err = quad(tds_calc_phi, 0, np.pi, args=(k0,g,qz,st,Z,dwf), epsabs=abs_tol, epsrel=rel_tol)
+
+    #return (total_one + total_two) * st
+    return 2 * total_one * st # Because g in x dirn, total_two always equals total_one
+
+
+def tds_calc_phi(phi,k0,g,qz,st,Z,dwf):
+  
+    qx = k0 * st * np.cos(phi)
+    qy = k0 * st * np.sin(phi)
+    
+    q1_sq = qx*qx+qy*qy+qz*qz #q1 = qx + qy + qz
+    q2_sq = (qx-g)*(qx-g)+qy*qy+qz*qz #q2 = qx + qy + qz - g 
+    gsq = g*g
+
+    f1 = electron_scattering_factor(Z, q1_sq, units="A") # Note units!
+    f2 = electron_scattering_factor(Z, q2_sq, units="A")
+    
+    dwfA = np.exp( - 2 * np.pi ** 2 * dwf * gsq)
+    dwfB = np.exp( - 2 * np.pi ** 2 * dwf * (q1_sq + q2_sq) )
+  
+    return f1*f2*(dwfA-dwfB)
+
 
 def calculate_EELS_EDX_scattering_factors(
     gridshape,

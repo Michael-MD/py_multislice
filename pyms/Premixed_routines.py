@@ -9,6 +9,9 @@ allows users to set up simulations faster and easier.
 import numpy as np
 import matplotlib.pyplot as plt # Added for debugging purposes
 import torch
+import sys
+import os
+
 from .py_multislice import (
     make_propagators,
     tqdm_handler,
@@ -526,7 +529,7 @@ def PACBED(
         T=T,
         P=P,
         showProgress=showProgress,
-        dtype = dtype,
+        dtype=dtype,
     )["PACBED"]
 
     return result
@@ -561,12 +564,16 @@ def STEM_multislice(
     detector_ranges=None,
     D=None,
     fractional_occupancy=True,
+    probes=None,
     displacements=True,
     subslicing=False,
     nT=5,
     P=None,
     T=None,
     signal_list=None,
+    precalc_probes=None,
+    Veff=None,
+    output_to_bandwidth_limit=False,
 ):
     """
     Perform a STEM simulation using only the multislice algorithm.
@@ -752,7 +759,7 @@ def STEM_multislice(
     # Output only to multislice bandwidth limit if only one thickness is
     # considered, otherwise the full array must be kept for subsequent
     # iterations of the multislice algorithm
-    output_to_bandwidth_limit = len(nslices) < 1
+    # output_to_bandwidth_limit = len(nslices) < 1
 
     kwargs = {
         "return_numpy": False,
@@ -826,16 +833,18 @@ def STEM_multislice(
     # Calculate effective scattering potentials for cross-section calculations
     # Note: these include Debye-Waller factor smearing whether or not the calculation
     # is frozen phonon. See Findlay et al., Ultramicroscopy 104 (2005) 126. https://doi.org/10.1016/j.ultramic.2005.03.004
-        Veff = structure.make_effective_scattering_potential(
-                signal_list,
-                gridshape,
-                eV,
-                subslices,
-                tiling,
-                device=device,
-                dtype=dtype,
-                fractional_occupancy=True,
-        )
+        if Veff is None:
+            Veff = structure.make_effective_scattering_potential(
+                    signal_list,
+                    gridshape,
+                    eV,
+                    subslices,
+                    tiling,
+                    device=device,
+                    dtype=dtype,
+                    fractional_occupancy=True,
+            )
+
     else:
         Veff = None
 
@@ -890,6 +899,7 @@ def STEM_multislice(
                 scan_posn=scan_posn,
                 device=device,
                 tiling=tiling,
+                precalc_probes=precalc_probes,
                 seed=seed,
                 showProgress=showProgress,
                 method_args=args,
@@ -1885,6 +1895,7 @@ def EFSTEM_MS(
     contr=0.95,
     dtype=float,
     order=1,
+    probes_shifted=None,    # k-space
     beam_tilt=[0, 0],
     specimen_tilt=[0, 0],
     tilt_units="mrad",
@@ -1892,6 +1903,8 @@ def EFSTEM_MS(
     showProgress=True,
     ionization_cutoff=None,
     Hn0=None,
+    coords=None,
+    qspace_out=True,
     P=None,
     T=None,
 ):
@@ -1988,98 +2001,105 @@ def EFSTEM_MS(
     else:
         device = torch.device("cpu")
 
-
     # ********************************************************
 
     # Calculate the size of the grid after band-width limiting
     bw_limit_size = size_of_bandwidth_limited_array(gridshape)
+    
+    if scan_posns is None:
+        scan_posns = generate_STEM_raster(rsize[0:2], eV, app)
 
-    # Assume real space probe is passed in so perform Fourier transform in
-    # anticipation of application of Fourier shift theorem
-    probe = focused_probe(
-            gridshape,
-            rsize[:2],
-            eV,
-            app,
-            df=df,
-            aberrations=aberrations,
-            beam_tilt=beam_tilt,
-            tilt_units=tilt_units,
-            qspace=True,
-        )
-    probe_ = ensure_torch_array(probe, device=device)
+    scan_max_x, scan_max_y, _ = scan_posns.shape
+
+    if probes_shifted is None:
+        probe = focused_probe(
+                gridshape,
+                rsize[:2],
+                eV,
+                app,
+                df=df,
+                aberrations=aberrations,
+                beam_tilt=beam_tilt,
+                tilt_units=tilt_units,
+                qspace=True,
+            ) / np.sqrt(np.prod(gridshape))
+        probe_ = ensure_torch_array(probe, device='cpu').type(torch.complex128)
+
+
+        # Make array of shifted probes
+        probes_shifted = torch.empty([*scan_posns.shape[0:2], *gridshape], dtype=torch.cfloat)
+        for i in tqdm(range(scan_max_x), desc="Making shifted probes: "):
+            for j in range(scan_max_y):
+                probes_shifted[i,j] = fourier_shift_torch(
+                                                    probe_, 
+                                                    scan_posns[i,j] * gridshape, 
+                                                    qspace_in=True, 
+                                                    qspace_out=True,
+                                                    dtype=float,
+                                                )
+
+    probes_shifted = ensure_torch_array(probes_shifted, device=device)
     # probe_ = torch.fft.fftn(probe_, dim=[-2, -1])
-
 
     # Convert thicknesses to number of unit cells
     nslices = np.ceil(thicknesses / structure.unitcell[2]).astype(int)
 
-    # Get the coordinates of the target atoms in a unit cell
-    mask = structure.atoms[:, 3] == Ztarget
+    if coords is None:
+        # Get the coordinates of the target atoms in a unit cell
+        mask = structure.atoms[:, 3] == Ztarget
 
-    # Adjust fractional coordinates for tiling of unit cell
-    # coords = structure.atoms[mask][:, :3] / np.asarray(tiling + [1])
-    # build up all ionization sites based on tiling
-    coords_single_cell = structure.atoms[mask][:, :3]
-    coords = []
-    for i in range(0,tiling[0]):
-        for j in range(0,tiling[1]):
-            for coord in coords_single_cell:
-                coords.append([coord[0] + i, coord[1]+j, coord[2]])
-        
-    coords = np.array(coords)
-    coords[:,0] /= tiling[0]
-    coords[:,1] /= tiling[1]
+        # Adjust fractional coordinates for tiling of unit cell
+        # coords = structure.atoms[mask][:, :3] / np.asarray(tiling + [1])
+        # build up all ionization sites based on tiling
+        coords_single_cell = structure.atoms[mask][:, :3]
+        coords = []
+        for i in range(0,tiling[0]):
+            for j in range(0,tiling[1]):
+                for coord in coords_single_cell:
+                    coords.append([coord[0] + i, coord[1]+j, coord[2]])
+            
+        coords = np.array(coords)
+        coords[:,0] /= tiling[0]
+        coords[:,1] /= tiling[1]
 
 
     if Hn0 is None:
         Hn0 = get_transitions(
-            Ztarget, n, ell, epsilon, eV, gridshape, rsize, order=order, contr=contr
+            Ztarget, n, ell, epsilon, eV, gridshape, rsize[:2], order=order, contr=contr
         )
 
+    Hn0 = ensure_torch_array(Hn0, device=device).type(torch.cfloat)
 
-    if scan_posns is None:
-        scan_posns = generate_STEM_raster(rsize[0:2], eV, app)
     result = np.zeros([*scan_posns.shape[0:2],*gridshape], dtype=torch_dtype_to_numpy(dtype))
 
-    scan_max_x, scan_max_y, _ = scan_posns.shape
+    
+
+    # Calculate propagator and transmission functions for multislice
+    if P is None or T is None:
+        P, T = multislice_precursor(
+            structure,
+            gridshape,
+            eV,
+            subslices,
+            tiling,
+            specimen_tilt,
+            tilt_units,
+            nT,
+            device,
+            dtype,
+            showProgress=False,
+            displacements=False,
+        )
+
+    P = ensure_torch_array(P, device=device).type(torch.cfloat)
+    T = ensure_torch_array(T, device=device).type(torch.cfloat)
 
     # Perform multislice simulation and return the tiled out result
     for i in tqdm(range(scan_max_x), desc="Row"):
         for j in tqdm(range(scan_max_y), desc='Col'):
-        # Calculate propagator and transmission functions for multislice
-            if P is None or T is None:
-                P, T = multislice_precursor(
-                    structure,
-                    gridshape,
-                    eV,
-                    subslices,
-                    tiling,
-                    specimen_tilt,
-                    tilt_units,
-                    nT,
-                    device,
-                    dtype,
-                    showProgress,
-                    displacements=False,
-                )
-
-            # _______________ shift illuminating probe _______________
-            # The shift operator array will be of size batch_size x Y x X
-            probes = fourier_shift_array(
-                gridshape,
-                scan_posns[i,j],
-                dtype=dtype,
-                device=device,
-                units="fractional",
-            )
-
-            # Apply shift to original probe
-            probe_shifted = probe_.view(*probe_.size()) * probes
-            # ____________________________________________________________
             result[i,j] = tile_out_ionization_image(
                 transition_potential_multislice(
-                    probe_shifted,
+                    probes_shifted[i,j],
                     nslices,
                     subslices,
                     P,
@@ -2091,6 +2111,7 @@ def EFSTEM_MS(
                     seed=None,
                     return_numpy=True,
                     qspace_in=True,
+                    qspace_out=qspace_out,
                     showProgress=False,
                     threshold=ionization_cutoff,
                     tqposition=1,
@@ -2098,7 +2119,9 @@ def EFSTEM_MS(
                 np.array([1,1]),
             )[0].astype(float)
 
+
     return result
+
 
 def EFSTEM_S(
     structure,
@@ -2138,7 +2161,18 @@ def EFSTEM_S(
     batch_size=3,
     S_offset=False,
     yield_single_layer=False,
+    aperture_shift=[0,0],
     ionization_sites=None,
+    fractional_occupancies=None,
+    use_coupled_basis=False,
+    device=None,
+    signal_list=None,
+    displacements=False,
+    return_elastic_wavefield=False,
+    return_exit_surface_wavefield=False,
+    skip_S1=False,
+    skip_S2=False,
+    perform_dwf_Hn0_shifting=False,
 ):
     """
     Perform an elemental mapping energy-filtered STEM (EFSTEM) simulation using
@@ -2275,10 +2309,13 @@ def EFSTEM_S(
     rsize[:2] *= np.asarray(tiling)
 
     # Choose GPU if available and CPU if not
-    if torch.cuda.is_available():
-        device = torch.device("cuda")
-    else:
-        device = torch.device("cpu")
+    if device is None:
+        if torch.cuda.is_available():
+            device = torch.device("cuda")
+        else:
+            device = torch.device("cpu")
+
+    fractional_occupancy = structure.fractional_occupancy
 
     # ********************************************************
 
@@ -2288,30 +2325,42 @@ def EFSTEM_S(
     # Convert thicknesses to number of unit cells
     nslices = np.ceil(thicknesses / structure.unitcell[2]).astype(int)
 
-    if ionization_sites is None:
+    if ionization_sites is not None:
+        fractional_occupancies = np.asarray(ionization_sites)[:, 3]
+
+    if ionization_sites is None or (fractional_occupancies is None and fractional_occupancy is True):
         # Get the coordinates of the target atoms in a unit cell
         mask = structure.atoms[:, 3] == Ztarget
-        # if structure.ionization_flags is not None:
-        #     mask = np.logical_and(structure.ionization_flags, mask)
 
         # Adjust fractional coordinates for tiling of unit cell
         # coords = structure.atoms[mask][:, :3] / np.asarray(tiling + [1])
         # build up all ionization sites based on tiling
-        coords_single_cell = structure.atoms[mask][:, :3]
+        coords_single_cell = structure.atoms[mask][:]
         ionization_sites = []
         for i in range(0,tiling[0]):
             for j in range(0,tiling[1]):
                 for coord in coords_single_cell:
-                    ionization_sites.append([coord[0] + i, coord[1]+j, coord[2]])
+                    ionization_sites.append([coord[0] + i, coord[1]+j, coord[2], coord[4], coord[5]])
+        
+        fractional_occupancies = np.asarray(ionization_sites)[:, 3]
+        dwfs = np.asarray(ionization_sites)[:, 4]
+        ionization_sites = np.asarray(ionization_sites)[:,:3]
         
         ionization_sites = np.array(ionization_sites)
         ionization_sites[:,0] /= tiling[0]
         ionization_sites[:,1] /= tiling[1]
 
+    
+
 
     if Hn0 is None:
-        Hn0 = get_transitions(
-            Ztarget, n, ell, epsilon, eV, gridshape, rsize, order=order, contr=contr
+        if use_coupled_basis:
+            get_transitions_func = get_transitions_coupled
+        else:
+            get_transitions_func = get_transitions
+
+        Hn0 = get_transitions_func(
+            Ztarget, n, ell, epsilon, eV, gridshape, rsize[:2], order=order, contr=contr
         )
 
     ionization_potentials = ensure_torch_array(Hn0, device='cpu').type(torch.cfloat)
@@ -2323,28 +2372,37 @@ def EFSTEM_S(
         scan_posns = np.zeros([*probes_shifted.shape[0:2], 2])
 
 
-    output = torch.zeros([*scan_posns.shape[0:2],*gridshape], dtype=float)
+    # output = torch.zeros([*scan_posns.shape[0:2],*gridshape], dtype=float).to(device)
+    output = torch.zeros([*scan_posns.shape[0:2],*gridshape], dtype=float).to('cpu')
 
-    scan_max_x, scan_max_y, _ = scan_posns.shape
+    if return_exit_surface_wavefield:
+        inter = torch.zeros([*scan_posns.shape[0:2],*gridshape], dtype=torch.complex64, device=device)
 
-
-    P, T = multislice_precursor(
-        structure=structure,
-        gridshape=gridshape,
-        eV=eV,
-        subslices=subslices,
-        tiling=tiling,
-        nT=nT,
-        showProgress=False,
-    )
+    if (P is None or T is None) and (S1 is None or S2 is None):
+        P, T = multislice_precursor(
+            structure=structure,
+            gridshape=gridshape,
+            eV=eV,
+            subslices=subslices,
+            tiling=tiling,
+            nT=nT,
+            showProgress=False,
+            specimen_tilt=specimen_tilt,
+            tilt_units=tilt_units,
+            displacements=displacements,
+        )
     
     from time import time
     start_time = time()
 
-    if s_mat_filename is not None:
-        import pickle
-        with open(s_mat_filename, 'rb') as file:
-            S1 = pickle.load(file)
+    if s_mat_filename is not None and not save_s_mat:
+        try:
+            import pickle
+            with open(s_mat_filename, 'rb') as file:
+                S1, S2 = pickle.load(file)
+        except:
+            ...
+    
 
     if S1 is None:
         S1 = scattering_matrix(
@@ -2362,12 +2420,1196 @@ def EFSTEM_S(
                 GPU_streaming=GPU_streaming,
             )
 
+
+    if S2 is None:
+        S2 = scattering_matrix(
+                rsize=rsize[0:2],
+                propagators=P,
+                transmission_functions=T,
+                nslice=niterations,
+                eV=eV,
+                alpha=extended_app,
+                batch_size=batch_size,
+                subslicing=True,
+                transposed=True,
+                PRISM_factor=PRISM_factor,
+                device=device,
+                showProgress=True,
+                stored_gridshape=gridshape,
+                GPU_streaming=GPU_streaming,
+            )
+        
+    P = ensure_torch_array(P, device=device).type(torch.cfloat)
+    T = ensure_torch_array(T, device=device).type(torch.cfloat)
+
     if save_s_mat:
         import pickle
         if s_mat_filename is None:
             s_mat_filename = 's_mat.pkl'
         with open(s_mat_filename, 'wb') as file:
-            pickle.dump(S1, file)
+            pickle.dump([S1,S2], file)
+
+    if probes_shifted is None:
+        scan_max_x, scan_max_y, _ = scan_posns.shape
+        # Assume real space probe is passed in so perform Fourier transform in
+        # anticipation of application of Fourier shift theorem
+        probe = focused_probe(
+                gridshape,
+                rsize[:2],
+                eV,
+                app,
+                df=df,
+                aperture_shift=aperture_shift,
+                aberrations=aberrations,
+                beam_tilt=beam_tilt,
+                tilt_units=tilt_units,
+                qspace=True,
+            ) 
+        probe_ = ensure_torch_array(probe, device='cpu').type(torch.complex128)
+
+
+        # Make array of shifted probes
+        probes_shifted = torch.empty([*scan_posns.shape[0:2], *gridshape], dtype=torch.cfloat)
+        for i in tqdm(range(scan_max_x), desc="Making shifted probes: "):
+            for j in range(scan_max_y):
+                probes_shifted[i,j] = fourier_shift_torch(
+                                                    probe_, 
+                                                    scan_posns[i,j] * gridshape, 
+                                                    qspace_in=True, 
+                                                    qspace_out=True,
+                                                    dtype=float,
+                                                )
+
+    
+    probes_shifted_expanded = probes_shifted.unsqueeze(0).type(torch.cfloat)
+
+    # probes_shifted_expanded_propagated = torch.fft.ifft2(probes_shifted_expanded.detach().clone()).to(device)
+    # S2.S = S2.S.to(device)
+    Smatshape = S2.S.shape
+    flattened_shape = [Smatshape[0], Smatshape[-2] * Smatshape[-1]]
+
+    Smatshape_S1 = S1.S.shape
+    flattened_shape_S1 = [Smatshape_S1[0], Smatshape_S1[-2] * Smatshape_S1[-1]]
+
+    nsignals = 0
+    if signal_list is not None:
+        Veff = structure.make_effective_scattering_potential(
+                    signal_list,
+                    gridshape,
+                    eV,
+                    subslices,
+                    tiling,
+                    device=device,
+                    dtype=dtype,
+                    fractional_occupancy=True,
+            )
+
+        nsignals = Veff.shape[0]
+        crosssec = torch.zeros((nsignals,*scan_posns.shape[:2]), dtype=torch.float32)
+    
+    for islice in tqdm(
+        range(niterations), desc="Slice: "
+    ):
+        subslice = islice % nsubslices
+
+        # Find inelastic transitions within this subslice
+        zmin = 0 if subslice == 0 else subslices[subslice - 1]
+        zmax = subslices[subslice]
+        
+        # Check if there are any more Ztarget atoms 
+        # in the remainder of the specimen. If not then 
+        # end the calculation
+        # if np.sum(ionization_sites[:, 2]% 1.0 >= islice * structure.unitcell[2]) == 0:
+        #     break
+
+        # Update S1
+        if not GPU_streaming:
+            S1.S = S1.S.to(device)
+        else:
+            S1.S = S1.S.to('cpu')
+
+        if not skip_S1:
+            S1.Propagate(
+                islice + S_offset, P, T, subslicing=True, batch_size=batch_size, showProgress=False
+            )            
+
+        S1.S = S1.S.to(device)
+
+        probes_shifted_expanded_propagated = torch.matmul(
+                                               probes_shifted_expanded.to(device)[..., S1.beams[0], S1.beams[1]], S1.S.view(flattened_shape_S1)
+                                            ).view(probes_shifted_expanded.shape) / np.sqrt(np.prod(gridshape))
+        
+
+        # probes_shifted_expanded_propagated = S1(probes_shifted_expanded)
+        S1.S = S1.S.to('cpu')
+
+        probes_shifted_expanded_propagated = probes_shifted_expanded_propagated.to('cpu')
+
+        # Update S2
+        if not GPU_streaming:
+            S2.S = S2.S.to(device)
+        else:
+            S2.S = S2.S.to('cpu')
+
+        S2.Propagate(
+            niterations - islice - S_offset, P, T, subslicing=True, batch_size=batch_size, showProgress=False, transpose=True,
+        )
+    
+        if not GPU_streaming:
+            S2.S = S2.S.to(device)
+        else:
+            S2.S = S2.S.to('cpu')
+
+        if islice != 0 or S_offset:
+            S2.S = torch.fft.ifft2(S2.S)
+
+        S2_flattened = torch.transpose(S2.S.view(flattened_shape), 0, 1).to(torch.complex64).to(device)
+
+        probes_shifted_expanded_propagated = probes_shifted_expanded_propagated.to(device)
+
+        atoms_in_slice = np.nonzero(
+            (ionization_sites[:, 2]% 1.0 >= zmin)
+            & (ionization_sites[:, 2]% 1.0 < zmax)
+        )
+
+        # if yield_single_layer:
+            # wo_S2 = torch.zeros(output.shape)
+
+
+        # do cross section calcs if requested
+        if signal_list is not None:
+            psi2 = torch.fft.fft2(torch.abs(probes_shifted_expanded_propagated)**2).to(device)
+            crosssec = crosssec.to(device)
+            for isignal in range(nsignals):
+                crosssec[isignal] += torch.sum(psi2 * Veff[isignal,subslice,:,:].to(device), dim=(-2,-1)).real.squeeze()
+            crosssec = crosssec.to('cpu')
+            psi2 = psi2.to('cpu')
+
+        for atom in atoms_in_slice[0]:
+            # Shift Hn0s to ionization site
+            p_ = (
+                    torch.from_numpy(ionization_sites[atom, :2] * gridshape)
+                )
+
+            if perform_dwf_Hn0_shifting:
+
+                pixperA = np.asarray(gridshape) / np.asarray(structure.unitcell[:2]) / tiling
+
+                # Generate thermal displacements
+                urms = torch.tensor(
+                    np.sqrt(dwfs[atom]) * pixperA,
+                    dtype=float,
+                    device='cpu',
+                )
+
+
+                # Add displacement sampled from normal distribution to account
+                # for atomic thermal motion
+                disp = (
+                    torch.randn(1, 2, dtype=float, device='cpu')
+                    * urms
+                ).squeeze()
+
+                p_ += disp
+
+            ionization_potentials_shifted_expanded = fourier_shift_torch(
+                                                ionization_potentials, 
+                                                p_, 
+                                                qspace_in=False, 
+                                                qspace_out=False,
+                                            ).unsqueeze(1).unsqueeze(1).to(device)
+            
+            # if fractional occupancy is requested then scale Hn0s appropriately
+            if fractional_occupancy:
+                ionization_potentials_shifted_expanded = np.sqrt(fractional_occupancies[atom]) * ionization_potentials_shifted_expanded
+
+
+            # Perform elementwise multiplication, psi_n is now order x scan_pos_x x scan_pos_y x gridshape
+            psi_n = probes_shifted_expanded_propagated * ionization_potentials_shifted_expanded
+            
+            
+            # plt.figure()
+            # plt.imshow(np.sum(np.abs(psi_n.cpu().numpy()), axis=0).squeeze())
+            # plt.show()
+
+
+            # print(psi_n[0].shape, S2_flattened.shape)
+
+            # from time import time
+
+            # break up multiplication to it can fit on gpu in parts at least
+            # st = time()
+
+            # print('psi_n: ', psi_n)
+            # print('S2.S: ', S2.S)
+
+            if skip_S2:
+                output += torch.sum(torch.abs(torch.fft.fft2(psi_n))**2, axis=0).cpu().numpy()
+
+            psi_n = psi_n.view([*psi_n.shape[:-2], np.prod(gridshape)])
+
+            # if return_exit_surface_wavefield:
+            
+            for Hn0i in range(len(ionization_potentials)):
+                if return_exit_surface_wavefield:
+                    inter[...]=0
+                    inter[..., -S2.beams[0], -S2.beams[1]] = torch.matmul(
+                                                                    psi_n[Hn0i]  , S2_flattened
+                                                                )
+                    # yield inter
+                    output += (torch.abs(torch.fft.ifft2(inter,dim=(-2,-1)))**2).cpu().numpy()
+                    # s = torch.zeros([*scan_posns.shape[0:2],*gridshape], dtype=torch.complex128).to('cpu')
+                    # # s[..., -S2.beams[0], -S2.beams[1]] += torch.fft.ifft2(
+                    # #                                 torch.matmul(
+                    # #                                     psi_n[Hn0i]  , S2_flattened
+                    # #                                 )
+                    # #                             , dim=(-2,-1)).to('cpu')
+                    # s[..., -S2.beams[0], -S2.beams[1]] += np.fft.ifft2(torch.matmul(
+                    #                                     psi_n[Hn0i]  , S2_flattened
+                    #                                 ).to('cpu').numpy())
+                    # return s
+                else:
+                    # output[...]=0
+                    output[..., -S2.beams[0], -S2.beams[1]] += (
+                                                (torch.abs(
+                                                        # torch.fft.fft2(
+                                                            torch.matmul(
+                                                                psi_n[Hn0i]  , S2_flattened
+                                                            )
+                                                        # )
+                                                    )**2).cpu().numpy()
+                                            )
+                    
+                    # plt.figure()
+                    # plt.imshow(np.fft.fftshift(output.squeeze()))
+                    # plt.show()
+                
+                # plt.figure()
+                # plt.imshow((np.abs(output)).squeeze())
+                # plt.show()
+                
+        # if yield_single_layer:
+        #     yield output
+        #     output *= 0
+                
+            
+
+
+            # print(time() - st, '*'*100, flush=True)
+
+            # st = time()
+            # output[..., -S2.beams[0], -S2.beams[1]] += torch.sum(
+            #                      torch.abs(
+            #                             # torch.fft.fft2(
+            #                                 torch.matmul(
+            #                                    psi_n.view([*psi_n.shape[:-2], np.prod(gridshape)]), S2_flattened
+            #                                 )
+            #                             # )
+            #                         )**2
+            #                 ,dim=0).cpu()
+            # print(time() - st, '&'*100, flush=True)
+
+            # if yield_single_layer:
+            #     wo_S2[..., -S2.beams[0], -S2.beams[1]] += torch.sum(
+            #                  torch.abs(
+            #                         torch.fft.fft2(psi_n)[..., -S2.beams[0], -S2.beams[1]]
+            #                         # bandwidth_limit_array_torch(psi_n, limit=extended_app / wavev(eV) / 2, qspace_in=False, qspace_out=True)
+            #                         # psi_n
+            #                     )**2
+            #             ,dim=0).cpu() / np.prod(gridshape)
+
+        # if yield_single_layer:
+        #     a = torch.clone(output)
+        #     b = torch.clone(wo_S2)
+        #     output *= 0
+        #     wo_S2 *= 0
+
+        #     yield b, a
+
+        # incase no atoms in a specific layer
+        try:
+            del ionization_potentials_shifted_expanded
+            del S2_flattened
+            del psi_n
+        except:
+            ...
+
+
+
+    end_time = time()
+    # print(end_time - start_time)
+
+    # return_list = {}
+
+    # if signal_list is not None:
+    #     return_list['crosssec'] = crosssec
+
+    # if return_elastic_wavefield:
+    #     S1.S = S1.S.to(device)
+    #     probes_shifted_expanded = probes_shifted_expanded.to(device)
+
+    #     probes_shifted_expanded_propagated = torch.matmul(
+    #                                         probes_shifted_expanded.to(device)[..., S1.beams[0], S1.beams[1]], S1.S.view(flattened_shape_S1)
+    #                                     ).view(probes_shifted_expanded.shape) / np.sqrt(np.prod(gridshape))
+    #     S1.S = S1.S.cpu()
+    #     probes_shifted_expanded = probes_shifted_expanded.cpu()
+        
+    #     return_list['elasticwf'] = torch.fft.fft2(probes_shifted_expanded_propagated).cpu().numpy()
+
+    # return_list['inelastic_I'] = (output).to('cpu').type(torch.float32).numpy()
+    
+    if signal_list is None:
+        if return_elastic_wavefield:
+            S1.S = S1.S.to(device)
+            probes_shifted_expanded = probes_shifted_expanded.to(device)
+
+            probes_shifted_expanded_propagated = torch.matmul(
+                                               probes_shifted_expanded.to(device)[..., S1.beams[0], S1.beams[1]], S1.S.view(flattened_shape_S1)
+                                            ).view(probes_shifted_expanded.shape) / np.sqrt(np.prod(gridshape))
+            S1.S = S1.S.cpu()
+            probes_shifted_expanded = probes_shifted_expanded.cpu()
+
+            # return torch.fft.fft2(probes_shifted_expanded_propagated).cpu().numpy(), (output).to('cpu').type(torch.float32).numpy()
+            return torch.fft.fft2(probes_shifted_expanded_propagated).cpu().numpy(), (output).to('cpu').type(torch.float32).numpy()
+        else:
+            return (output).to('cpu').type(torch.float32).numpy()
+    else:
+        return ((output).to('cpu').type(torch.float32).numpy(), crosssec)
+
+
+
+
+
+def EFSTEM_S_PACBED_sep(
+    structure,
+    gridshape,
+    eV,
+    app,
+    thicknesses,
+    Ztarget,
+    n,
+    ell,
+    epsilon,
+    scan_posns=None,
+    probes_shifted=None,
+    df=0,
+    subslices=[1.0],
+    tiling=[1, 1],
+    contr=0.95,
+    dtype=float,
+    order=1,
+    beam_tilt=[0, 0],
+    specimen_tilt=[0, 0],
+    tilt_units="mrad",
+    aberrations=[],
+    showProgress=True,
+    ionization_cutoff=None,
+    Hn0=None,
+    P=None,
+    T=None,
+    PRISM_factor=[1,1],
+    save_s_mat=False,
+    s_mat_filename=None,
+    nT=1,
+    S1=None,
+    S2=None,
+    extended_app=40,
+    GPU_streaming=False,
+    batch_size=3,
+    S_offset=False,
+    yield_single_layer=False,
+    aperture_shift=[0,0],
+    ionization_sites=None,
+    fractional_occupancies=None,
+    use_coupled_basis=False,
+    device=None,
+    signal_list=None,
+    displacements=False,
+    return_elastic_wavefield=False,
+    return_exit_surface_wavefield=False,
+    skip_S1=False,
+    skip_S2=False,
+):
+    """
+    Perform an elemental mapping energy-filtered STEM (EFSTEM) simulation using
+    S matrix.
+
+    Parameters
+    ----------
+    structure : pyms.structure_routines.structure
+        The structure of interest
+    gridshape : (2,) array_like
+        Pixel size of the simulation grid
+    eV : float
+        Probe energy in electron volts
+    app : float
+        Objective aperture in mrad
+    thicknesses : float or array_like
+        Thickness of the calculation
+    Ztarget : int
+        Atomic number of the ionization targets
+    n : int
+        Principal atomic number of the bound transition of interest (1 for K
+        shell, 2 for L shell etc.)
+    ell : int
+        orbital angular momentum quantum number of hte bound transition of
+        interest
+    epsilon : float
+        Energy above ionization threshold energy
+    scan_posn:
+        Probe position
+    probes_shifted: array_like, optional
+        An array of probe positions in reciprocal space. The dimensions of the array should 
+        have dimensions (scan_positions_rows, scan_positions_columns, gridshape). If none is 
+        provided the set of scan positions provided are used.
+    df : float or array_like, optional
+        Probe defocus, 0 by default.
+    subslices : array_like, optional
+        A one dimensional array-like object containing the depths (in fractional
+        coordinates) at which the object will be subsliced. The last entry
+        should always be 1.0. For example, to slice the object into four equal
+        sized slices pass [0.25,0.5,0.75,1.0]
+    tiling : (2,) array_like, optional
+        Tiling of a repeat unit cell on simulation grid
+    contr : float, optional
+        A threshold for inclusion of ionization transitions within the
+        calculation, if contr = 1.0 all ionization transitions will be inlcuded
+        in the simulation otherwise only the transitions that make up a
+        fraction equal to contr of the total ionization transitions will be
+        included
+    dtype : torch.dtype, optional
+        Datatype of the simulation arrays, by default 32-bit floating point
+    order : int,optional
+        Largest change in orbital angular momentum quantum number, order = 1
+        gives all dipole terms, order = 2 gives all quadropole terms etc.
+    beam_tilt : array_like, optional
+        Allows the user to simulate a (small < 50 mrad) beam tilt, To maintain
+        periodicity of the wave function at the boundaries this tilt is rounded
+        to the nearest pixel value.
+    specimen_tilt : array_like, optional
+        Allows the user to simulate a (small < 50 mrad) tilt of the specimen,
+        by shearing the propagator. Units given by input variable tilt_units.
+    tilt_units : string, optional
+        Units of specimen and beam tilt, can be 'mrad','pixels' or 'invA'
+    aberrations : list, optional
+        A list containing a set of the class aberration, pass an empty list for
+        an unaberrated probe.
+    showProgress : str or bool, optional
+        Pass False to disable progress readout, pass 'notebook' to get correct
+        progress bar behaviour inside a jupyter notebook
+    ionization_cutoff : float
+        threshold below which the contribution of certain ionizations will be
+        ignored.
+    Hn0 : (n,y,x) np.complex, optional
+        Precalculated Hn0s ionization transition potentials, if not provided
+        these will be calculated.
+    P : (nslices,y,x) array_like, optional
+        Precalculated multislice propagators, default is None which will mean
+        that these are calculated within the routine.
+    T : (nT,nslices,y,x) array_like, optional
+        Precalculated multislice transmission functions, default is None which
+        will mean that these are calculated within the routine.
+    PRISM_factor : int (2,) array_like, optional
+        The PRISM "interpolation factor" this is the amount by which the
+        scattering matrices are cropped in real space to speed up
+        calculations see Ophus, Colin. "A fast image simulation algorithm
+        for scanning transmission electron microscopy." Advanced structural
+        and chemical imaging 3.1 (2017): 13 for details on this.
+    save_s_mat: bool, optional
+        Saves S1 to be reused in subsequent calls.
+    s_mat_filename: str, optional
+        If specified then S1 is loaded or save depending on the save_s_mat arguement
+    nT : int, optional
+        Number of independent multislice transmission functions generated and
+        then selected from in the frozen phonon algorithm. If nT < 1 an absorptive 
+        calculation is performed.
+    S1: class scattering_matrix, optional
+        Scattering matrix for propagating 0 slices i.e. identity. If none specified 
+        then these are calculated internally.
+    S2: class scattering_matrix, optional
+        Scattering matrix used to propagate wave field from entrace to exit surface.
+        If none specified then these are calculated internally.
+    extended_app : float, optional
+        Maximum input angle for the scattering matrix, should match the
+        probe forming aperture used in experiment
+    batch_size : int, optional
+        The multislice algorithm can be performed on multiple scattering
+        matrix columns at once to parrallelize computation, this number is
+        set by batch_size.
+    GPU_streaming : bool, optional
+        If True, the scattering matrix will be stored off GPU RAM and
+        streamed to GPU RAM as necessary, does nothing if the calculation
+        is CPU only.
+    batch_size : int, optional
+            The multislice algorithm can be performed on multiple scattering
+            matrix columns at once to parrallelize computation, this number is
+            set by batch_size.
+    S_offset : bool, optional
+        Since the wave field at the entrance surface is used for all atoms in the 
+        given layer, when set to true the wave field at the end of the given slice
+        is used instead.
+    yield_single_layer : bool, optional
+        Returns generator which when looped over returns the wave field from each slice
+        seperately.
+    Returns
+    -------
+    result : (scan_posns, Y,X) array_like
+        The EFTEM images at each scan position specified.
+    """
+
+    tdisable, tqdm = tqdm_handler(showProgress)
+
+    # Calculate grid size in Angstrom
+    rsize = np.zeros(3)
+    rsize[:3] = structure.unitcell[:3]
+    rsize[:2] *= np.asarray(tiling)
+
+    # Choose GPU if available and CPU if not
+    if device is None:
+        if torch.cuda.is_available():
+            device = torch.device("cuda")
+        else:
+            device = torch.device("cpu")
+
+    fractional_occupancy = structure.fractional_occupancy
+
+    # ********************************************************
+
+    # Calculate the size of the grid after band-width limiting
+    bw_limit_size = size_of_bandwidth_limited_array(gridshape)
+
+    # Convert thicknesses to number of unit cells
+    nslices = np.ceil(thicknesses / structure.unitcell[2]).astype(int)
+
+    if ionization_sites is not None:
+        fractional_occupancies = np.asarray(ionization_sites)[:, 3]
+
+    if ionization_sites is None or (fractional_occupancies is None and fractional_occupancy is True):
+        # Get the coordinates of the target atoms in a unit cell
+        mask = structure.atoms[:, 3] == Ztarget
+
+        # Adjust fractional coordinates for tiling of unit cell
+        # coords = structure.atoms[mask][:, :3] / np.asarray(tiling + [1])
+        # build up all ionization sites based on tiling
+        coords_single_cell = structure.atoms[mask][:]
+        ionization_sites = []
+        for i in range(0,tiling[0]):
+            for j in range(0,tiling[1]):
+                for coord in coords_single_cell:
+                    ionization_sites.append([coord[0] + i, coord[1]+j, coord[2], coord[4]])
+        
+        fractional_occupancies = np.asarray(ionization_sites)[:, 3]
+        ionization_sites = np.asarray(ionization_sites)[:,:3]
+        
+        ionization_sites = np.array(ionization_sites)
+        ionization_sites[:,0] /= tiling[0]
+        ionization_sites[:,1] /= tiling[1]
+
+    
+
+
+    if Hn0 is None:
+        if use_coupled_basis:
+            get_transitions_func = get_transitions_coupled
+        else:
+            get_transitions_func = get_transitions
+
+        Hn0 = get_transitions_func(
+            Ztarget, n, ell, epsilon, eV, gridshape, rsize[:2], order=order, contr=contr
+        )
+
+    ionization_potentials = ensure_torch_array(Hn0, device='cpu').type(torch.cfloat)
+    niterations = nslices * (nsubslices:=len(subslices))
+
+    if scan_posns is None and probes_shifted is None:
+        scan_posns = generate_STEM_raster(rsize[0:2], eV, app)
+    elif probes_shifted is not None:
+        scan_posns = np.zeros([*probes_shifted.shape[0:2], 2])
+
+
+    # output = torch.zeros([*scan_posns.shape[0:2],*gridshape], dtype=float).to(device)
+    output = torch.zeros([*scan_posns.shape[0:2],*gridshape], dtype=float).to('cpu')
+    output_list = []
+
+    if return_exit_surface_wavefield:
+        inter = torch.zeros([*scan_posns.shape[0:2],*gridshape], dtype=torch.complex64, device=device)
+
+    if (P is None or T is None) and (S1 is None or S2 is None):
+        P, T = multislice_precursor(
+            structure=structure,
+            gridshape=gridshape,
+            eV=eV,
+            subslices=subslices,
+            tiling=tiling,
+            nT=nT,
+            showProgress=False,
+            specimen_tilt=specimen_tilt,
+            tilt_units=tilt_units,
+            displacements=displacements,
+        )
+    
+    from time import time
+    start_time = time()
+
+    if s_mat_filename is not None and not save_s_mat:
+        try:
+            import pickle
+            with open(s_mat_filename, 'rb') as file:
+                S1, S2 = pickle.load(file)
+        except:
+            ...
+    
+
+    if S1 is None:
+        S1 = scattering_matrix(
+                rsize=rsize[0:2],
+                propagators=P,
+                transmission_functions=T,
+                nslice=0,
+                eV=eV,
+                alpha=app,
+                batch_size=batch_size,
+                subslicing=True,
+                device=device,
+                showProgress=True,
+                stored_gridshape=gridshape,
+                GPU_streaming=GPU_streaming,
+            )
+
+
+    if S2 is None:
+        S2 = scattering_matrix(
+                rsize=rsize[0:2],
+                propagators=P,
+                transmission_functions=T,
+                nslice=niterations,
+                eV=eV,
+                alpha=extended_app,
+                batch_size=batch_size,
+                subslicing=True,
+                transposed=True,
+                PRISM_factor=PRISM_factor,
+                device=device,
+                showProgress=True,
+                stored_gridshape=gridshape,
+                GPU_streaming=GPU_streaming,
+            )
+        
+    P = ensure_torch_array(P, device=device).type(torch.cfloat)
+    T = ensure_torch_array(T, device=device).type(torch.cfloat)
+
+    if save_s_mat:
+        import pickle
+        if s_mat_filename is None:
+            s_mat_filename = 's_mat.pkl'
+        with open(s_mat_filename, 'wb') as file:
+            pickle.dump([S1,S2], file)
+
+    if probes_shifted is None:
+        scan_max_x, scan_max_y, _ = scan_posns.shape
+        # Assume real space probe is passed in so perform Fourier transform in
+        # anticipation of application of Fourier shift theorem
+        probe = focused_probe(
+                gridshape,
+                rsize[:2],
+                eV,
+                app,
+                df=df,
+                aperture_shift=aperture_shift,
+                aberrations=aberrations,
+                beam_tilt=beam_tilt,
+                tilt_units=tilt_units,
+                qspace=True,
+            ) 
+        probe_ = ensure_torch_array(probe, device='cpu').type(torch.complex128)
+
+
+        # Make array of shifted probes
+        probes_shifted = torch.empty([*scan_posns.shape[0:2], *gridshape], dtype=torch.cfloat)
+        for i in tqdm(range(scan_max_x), desc="Making shifted probes: "):
+            for j in range(scan_max_y):
+                probes_shifted[i,j] = fourier_shift_torch(
+                                                    probe_, 
+                                                    scan_posns[i,j] * gridshape, 
+                                                    qspace_in=True, 
+                                                    qspace_out=True,
+                                                    dtype=float,
+                                                )
+
+    
+    probes_shifted_expanded = probes_shifted.unsqueeze(0).type(torch.cfloat)
+
+    # probes_shifted_expanded_propagated = torch.fft.ifft2(probes_shifted_expanded.detach().clone()).to(device)
+    # S2.S = S2.S.to(device)
+    Smatshape = S2.S.shape
+    flattened_shape = [Smatshape[0], Smatshape[-2] * Smatshape[-1]]
+
+    Smatshape_S1 = S1.S.shape
+    flattened_shape_S1 = [Smatshape_S1[0], Smatshape_S1[-2] * Smatshape_S1[-1]]
+
+    nsignals = 0
+    if signal_list is not None:
+        Veff = structure.make_effective_scattering_potential(
+                    signal_list,
+                    gridshape,
+                    eV,
+                    subslices,
+                    tiling,
+                    device=device,
+                    dtype=dtype,
+                    fractional_occupancy=True,
+            )
+
+        nsignals = Veff.shape[0]
+        crosssec = torch.zeros((nsignals,*scan_posns.shape[:2]), dtype=torch.float32)
+    
+    for islice in tqdm(
+        range(niterations), desc="Slice: "
+    ):
+        subslice = islice % nsubslices
+
+        # Find inelastic transitions within this subslice
+        zmin = 0 if subslice == 0 else subslices[subslice - 1]
+        zmax = subslices[subslice]
+        
+        # Check if there are any more Ztarget atoms 
+        # in the remainder of the specimen. If not then 
+        # end the calculation
+        # if np.sum(ionization_sites[:, 2]% 1.0 >= islice * structure.unitcell[2]) == 0:
+        #     break
+
+        # Update S1
+        if not GPU_streaming:
+            S1.S = S1.S.to(device)
+        else:
+            S1.S = S1.S.to('cpu')
+
+        if not skip_S1:
+            S1.Propagate(
+                islice + S_offset, P, T, subslicing=True, batch_size=batch_size, showProgress=False
+            )            
+
+        S1.S = S1.S.to(device)
+
+        probes_shifted_expanded_propagated = torch.matmul(
+                                               probes_shifted_expanded.to(device)[..., S1.beams[0], S1.beams[1]], S1.S.view(flattened_shape_S1)
+                                            ).view(probes_shifted_expanded.shape) / np.sqrt(np.prod(gridshape))
+        
+
+        # probes_shifted_expanded_propagated = S1(probes_shifted_expanded)
+        S1.S = S1.S.to('cpu')
+
+        probes_shifted_expanded_propagated = probes_shifted_expanded_propagated.to('cpu')
+
+        # Update S2
+        if not GPU_streaming:
+            S2.S = S2.S.to(device)
+        else:
+            S2.S = S2.S.to('cpu')
+
+        S2.Propagate(
+            niterations - islice - S_offset, P, T, subslicing=True, batch_size=batch_size, showProgress=False, transpose=True,
+        )
+    
+        if not GPU_streaming:
+            S2.S = S2.S.to(device)
+        else:
+            S2.S = S2.S.to('cpu')
+
+        if islice != 0 or S_offset:
+            S2.S = torch.fft.ifft2(S2.S)
+
+        S2_flattened = torch.transpose(S2.S.view(flattened_shape), 0, 1).to(torch.complex64).to(device)
+
+        probes_shifted_expanded_propagated = probes_shifted_expanded_propagated.to(device)
+
+        atoms_in_slice = np.nonzero(
+            (ionization_sites[:, 2]% 1.0 >= zmin)
+            & (ionization_sites[:, 2]% 1.0 < zmax)
+        )
+
+        # if yield_single_layer:
+            # wo_S2 = torch.zeros(output.shape)
+
+
+        # do cross section calcs if requested
+        if signal_list is not None:
+            psi2 = torch.fft.fft2(torch.abs(probes_shifted_expanded_propagated)**2).to(device)
+            crosssec = crosssec.to(device)
+            for isignal in range(nsignals):
+                crosssec[isignal] += torch.sum(psi2 * Veff[isignal,subslice,:,:].to(device), dim=(-2,-1)).real.squeeze()
+            crosssec = crosssec.to('cpu')
+            psi2 = psi2.to('cpu')
+
+        for atom in atoms_in_slice[0]:
+            # Shift Hn0s to ionization site
+            p_ = (
+                    torch.from_numpy(ionization_sites[atom, :2] * gridshape)
+                )
+
+            ionization_potentials_shifted_expanded = fourier_shift_torch(
+                                                ionization_potentials, 
+                                                p_, 
+                                                qspace_in=False, 
+                                                qspace_out=False,
+                                            ).unsqueeze(1).unsqueeze(1).to(device)
+            
+            # if fractional occupancy is requested then scale Hn0s appropriately
+            if fractional_occupancy:
+                ionization_potentials_shifted_expanded = np.sqrt(fractional_occupancies[atom]) * ionization_potentials_shifted_expanded
+
+
+            # Perform elementwise multiplication, psi_n is now order x scan_pos_x x scan_pos_y x gridshape
+            psi_n = probes_shifted_expanded_propagated * ionization_potentials_shifted_expanded
+            
+            
+            # plt.figure()
+            # plt.imshow(np.sum(np.abs(psi_n.cpu().numpy()), axis=0).squeeze())
+            # plt.show()
+
+
+            # print(psi_n[0].shape, S2_flattened.shape)
+
+            # from time import time
+
+            # break up multiplication to it can fit on gpu in parts at least
+            # st = time()
+
+            # print('psi_n: ', psi_n)
+            # print('S2.S: ', S2.S)
+
+            if skip_S2:
+                output += torch.sum(torch.abs(torch.fft.fft2(psi_n))**2, axis=0).cpu().numpy()
+
+            psi_n = psi_n.view([*psi_n.shape[:-2], np.prod(gridshape)])
+
+            # if return_exit_surface_wavefield:
+            output[...]=0
+            for Hn0i in range(len(ionization_potentials)):
+                if return_exit_surface_wavefield:
+                    inter[...]=0
+                    inter[..., -S2.beams[0], -S2.beams[1]] = torch.matmul(
+                                                                    psi_n[Hn0i]  , S2_flattened
+                                                                )
+                    # yield inter
+                    output += (torch.abs(torch.fft.ifft2(inter,dim=(-2,-1)))**2).cpu().numpy()
+                    # s = torch.zeros([*scan_posns.shape[0:2],*gridshape], dtype=torch.complex128).to('cpu')
+                    # # s[..., -S2.beams[0], -S2.beams[1]] += torch.fft.ifft2(
+                    # #                                 torch.matmul(
+                    # #                                     psi_n[Hn0i]  , S2_flattened
+                    # #                                 )
+                    # #                             , dim=(-2,-1)).to('cpu')
+                    # s[..., -S2.beams[0], -S2.beams[1]] += np.fft.ifft2(torch.matmul(
+                    #                                     psi_n[Hn0i]  , S2_flattened
+                    #                                 ).to('cpu').numpy())
+                    # return s
+                else:
+                    
+                    # output[..., -S2.beams[0], -S2.beams[1]] += (
+                    #                             (torch.abs(
+                    #                                     # torch.fft.fft2(
+                    #                                         torch.matmul(
+                    #                                             psi_n[Hn0i]  , S2_flattened
+                    #                                         )
+                    #                                     # )
+                    #                                 )**2).cpu().numpy()
+                    #                         )
+
+                    output[..., -S2.beams[0], -S2.beams[1]] += (
+                                                (torch.abs(
+                                                        # torch.fft.fft2(
+                                                            torch.matmul(
+                                                                psi_n[Hn0i]  , S2_flattened
+                                                            )
+                                                        # )
+                                                    )**2).cpu().numpy()
+                                            )
+                    
+                    
+
+            output_list.append(output.sum((0, 1)))
+
+                
+        # if yield_single_layer:
+        #     yield output
+        #     output *= 0
+                
+            
+
+
+            # print(time() - st, '*'*100, flush=True)
+
+            # st = time()
+            # output[..., -S2.beams[0], -S2.beams[1]] += torch.sum(
+            #                      torch.abs(
+            #                             # torch.fft.fft2(
+            #                                 torch.matmul(
+            #                                    psi_n.view([*psi_n.shape[:-2], np.prod(gridshape)]), S2_flattened
+            #                                 )
+            #                             # )
+            #                         )**2
+            #                 ,dim=0).cpu()
+            # print(time() - st, '&'*100, flush=True)
+
+            # if yield_single_layer:
+            #     wo_S2[..., -S2.beams[0], -S2.beams[1]] += torch.sum(
+            #                  torch.abs(
+            #                         torch.fft.fft2(psi_n)[..., -S2.beams[0], -S2.beams[1]]
+            #                         # bandwidth_limit_array_torch(psi_n, limit=extended_app / wavev(eV) / 2, qspace_in=False, qspace_out=True)
+            #                         # psi_n
+            #                     )**2
+            #             ,dim=0).cpu() / np.prod(gridshape)
+
+        # if yield_single_layer:
+        #     a = torch.clone(output)
+        #     b = torch.clone(wo_S2)
+        #     output *= 0
+        #     wo_S2 *= 0
+
+        #     yield b, a
+
+        # incase no atoms in a specific layer
+        try:
+            del ionization_potentials_shifted_expanded
+            del S2_flattened
+            del psi_n
+        except:
+            ...
+
+
+
+    end_time = time()
+    # print(end_time - start_time)
+
+    # return_list = {}
+
+    # if signal_list is not None:
+    #     return_list['crosssec'] = crosssec
+
+    # if return_elastic_wavefield:
+    #     S1.S = S1.S.to(device)
+    #     probes_shifted_expanded = probes_shifted_expanded.to(device)
+
+    #     probes_shifted_expanded_propagated = torch.matmul(
+    #                                         probes_shifted_expanded.to(device)[..., S1.beams[0], S1.beams[1]], S1.S.view(flattened_shape_S1)
+    #                                     ).view(probes_shifted_expanded.shape) / np.sqrt(np.prod(gridshape))
+    #     S1.S = S1.S.cpu()
+    #     probes_shifted_expanded = probes_shifted_expanded.cpu()
+        
+    #     return_list['elasticwf'] = torch.fft.fft2(probes_shifted_expanded_propagated).cpu().numpy()
+
+    # return_list['inelastic_I'] = (output).to('cpu').type(torch.float32).numpy()
+    
+    if signal_list is None:
+        if return_elastic_wavefield:
+            S1.S = S1.S.to(device)
+            probes_shifted_expanded = probes_shifted_expanded.to(device)
+
+            probes_shifted_expanded_propagated = torch.matmul(
+                                               probes_shifted_expanded.to(device)[..., S1.beams[0], S1.beams[1]], S1.S.view(flattened_shape_S1)
+                                            ).view(probes_shifted_expanded.shape) / np.sqrt(np.prod(gridshape))
+            S1.S = S1.S.cpu()
+            probes_shifted_expanded = probes_shifted_expanded.cpu()
+
+            # return torch.fft.fft2(probes_shifted_expanded_propagated).cpu().numpy(), (output).to('cpu').type(torch.float32).numpy()
+            return torch.fft.fft2(probes_shifted_expanded_propagated).cpu().numpy(), (output).to('cpu').type(torch.float32).numpy()
+        else:
+            return output_list
+    else:
+        return (output_list, crosssec)
+
+
+
+
+def STEM_S(
+    structure,
+    gridshape,
+    eV,
+    app,
+    thicknesses,
+    scan_posns=None,
+    probes_shifted=None,
+    df=0,
+    subslices=[1.0],
+    tiling=[1, 1],
+    beam_tilt=[0, 0],
+    specimen_tilt=[0, 0],
+    tilt_units="mrad",
+    aberrations=[],
+    showProgress=True,
+    P=None,
+    T=None,
+    PRISM_factor=[1,1],
+    save_s_mat=False,
+    s_mat_filename=None,
+    nT=1,
+    S2=None,
+    extended_app=40,
+    GPU_streaming=False,
+    batch_size=3,
+    device=None,
+):
+    """
+    Perform an elemental mapping energy-filtered STEM (EFSTEM) simulation using
+    S matrix.
+
+    Parameters
+    ----------
+    structure : pyms.structure_routines.structure
+        The structure of interest
+    gridshape : (2,) array_like
+        Pixel size of the simulation grid
+    eV : float
+        Probe energy in electron volts
+    app : float
+        Objective aperture in mrad
+    thicknesses : float or array_like
+        Thickness of the calculation
+    scan_posn:
+        Probe position
+    probes_shifted: array_like, optional
+        An array of probe positions in reciprocal space. The dimensions of the array should 
+        have dimensions (scan_positions_rows, scan_positions_columns, gridshape). If none is 
+        provided the set of scan positions provided are used.
+    df : float or array_like, optional
+        Probe defocus, 0 by default.
+    subslices : array_like, optional
+        A one dimensional array-like object containing the depths (in fractional
+        coordinates) at which the object will be subsliced. The last entry
+        should always be 1.0. For example, to slice the object into four equal
+        sized slices pass [0.25,0.5,0.75,1.0]
+    tiling : (2,) array_like, optional
+        Tiling of a repeat unit cell on simulation grid
+    dtype : torch.dtype, optional
+        Datatype of the simulation arrays, by default 32-bit floating point
+    order : int,optional
+        Largest change in orbital angular momentum quantum number, order = 1
+        gives all dipole terms, order = 2 gives all quadropole terms etc.
+    beam_tilt : array_like, optional
+        Allows the user to simulate a (small < 50 mrad) beam tilt, To maintain
+        periodicity of the wave function at the boundaries this tilt is rounded
+        to the nearest pixel value.
+    specimen_tilt : array_like, optional
+        Allows the user to simulate a (small < 50 mrad) tilt of the specimen,
+        by shearing the propagator. Units given by input variable tilt_units.
+    tilt_units : string, optional
+        Units of specimen and beam tilt, can be 'mrad','pixels' or 'invA'
+    aberrations : list, optional
+        A list containing a set of the class aberration, pass an empty list for
+        an unaberrated probe.
+    showProgress : str or bool, optional
+        Pass False to disable progress readout, pass 'notebook' to get correct
+        progress bar behaviour inside a jupyter notebook
+    P : (nslices,y,x) array_like, optional
+        Precalculated multislice propagators, default is None which will mean
+        that these are calculated within the routine.
+    T : (nT,nslices,y,x) array_like, optional
+        Precalculated multislice transmission functions, default is None which
+        will mean that these are calculated within the routine.
+    PRISM_factor : int (2,) array_like, optional
+        The PRISM "interpolation factor" this is the amount by which the
+        scattering matrices are cropped in real space to speed up
+        calculations see Ophus, Colin. "A fast image simulation algorithm
+        for scanning transmission electron microscopy." Advanced structural
+        and chemical imaging 3.1 (2017): 13 for details on this.
+    save_s_mat: bool, optional
+        Saves S1 to be reused in subsequent calls.
+    s_mat_filename: str, optional
+        If specified then S1 is loaded or save depending on the save_s_mat arguement
+    nT : int, optional
+        Number of independent multislice transmission functions generated and
+        then selected from in the frozen phonon algorithm. If nT < 1 an absorptive 
+        calculation is performed.
+    S2: class scattering_matrix, optional
+        Scattering matrix used to propagate wave field from entrace to exit surface.
+        If none specified then these are calculated internally.
+    extended_app : float, optional
+        Maximum input angle for the scattering matrix, should match the
+        probe forming aperture used in experiment
+    batch_size : int, optional
+        The multislice algorithm can be performed on multiple scattering
+        matrix columns at once to parrallelize computation, this number is
+        set by batch_size.
+    GPU_streaming : bool, optional
+        If True, the scattering matrix will be stored off GPU RAM and
+        streamed to GPU RAM as necessary, does nothing if the calculation
+        is CPU only.
+    batch_size : int, optional
+            The multislice algorithm can be performed on multiple scattering
+            matrix columns at once to parrallelize computation, this number is
+            set by batch_size.
+    S_offset : bool, optional
+        Since the wave field at the entrance surface is used for all atoms in the 
+        given layer, when set to true the wave field at the end of the given slice
+        is used instead.
+    yield_single_layer : bool, optional
+        Returns generator which when looped over returns the wave field from each slice
+        seperately.
+    Returns
+    -------
+    result : (scan_posns, Y,X) array_like
+        The EFTEM images at each scan position specified.
+    """
+
+    tdisable, tqdm = tqdm_handler(showProgress)
+
+    # Calculate grid size in Angstrom
+    rsize = np.zeros(3)
+    rsize[:3] = structure.unitcell[:3]
+    rsize[:2] *= np.asarray(tiling)
+
+    # Choose GPU if available and CPU if not
+    if device is None:
+        if torch.cuda.is_available():
+            device = torch.device("cuda")
+        else:
+            device = torch.device("cpu")
+
+    
+
+    # ********************************************************
+
+    # Calculate the size of the grid after band-width limiting
+    bw_limit_size = size_of_bandwidth_limited_array(gridshape)
+
+    # Convert thicknesses to number of unit cells
+    nslices = np.ceil(thicknesses / structure.unitcell[2]).astype(int)
+    niterations = nslices * (nsubslices:=len(subslices))
+
+    if scan_posns is None and probes_shifted is None:
+        scan_posns = generate_STEM_raster(rsize[0:2], eV, app)
+    elif probes_shifted is not None:
+        scan_posns = np.zeros([*probes_shifted.shape[0:2], 2])
+
+    # output = torch.zeros([*scan_posns.shape[0:2],*gridshape], dtype=float).to(device)
+
+    if P is None or T is None:
+        P, T = multislice_precursor(
+            structure=structure,
+            gridshape=gridshape,
+            eV=eV,
+            subslices=subslices,
+            tiling=tiling,
+            nT=nT,
+            showProgress=False,
+            specimen_tilt=specimen_tilt,
+            tilt_units=tilt_units,
+            # displacements=False,
+        )
+
+    P = ensure_torch_array(P, device=device).type(torch.cfloat)
+    T = ensure_torch_array(T, device=device).type(torch.cfloat)
+    
+    from time import time
+    start_time = time()
+
+    if s_mat_filename is not None and not save_s_mat:
+        try:
+            import pickle
+            with open(s_mat_filename, 'rb') as file:
+                S1, S2 = pickle.load(file)
+        except:
+            ...
 
     if S2 is None:
         S2 = scattering_matrix(
@@ -2387,7 +3629,15 @@ def EFSTEM_S(
                 GPU_streaming=GPU_streaming,
             )
 
+    if save_s_mat:
+        import pickle
+        if s_mat_filename is None:
+            s_mat_filename = 's_mat.pkl'
+        with open(s_mat_filename, 'wb') as file:
+            pickle.dump([S1,S2], file)
+
     if probes_shifted is None:
+        scan_max_x, scan_max_y, _ = scan_posns.shape
         # Assume real space probe is passed in so perform Fourier transform in
         # anticipation of application of Fourier shift theorem
         probe = focused_probe(
@@ -2412,134 +3662,117 @@ def EFSTEM_S(
                                                     probe_, 
                                                     scan_posns[i,j] * gridshape, 
                                                     qspace_in=True, 
-                                                    qspace_out=True,
+                                                    qspace_out=False,
                                                     dtype=float,
                                                 )
 
-    
-    probes_shifted_expanded = probes_shifted.unsqueeze(0).type(torch.cfloat)
-
     # probes_shifted_expanded_propagated = torch.fft.ifft2(probes_shifted_expanded.detach().clone()).to(device)
-    S2.S = S2.S.to(device)
     Smatshape = S2.S.shape
     flattened_shape = [Smatshape[0], Smatshape[-2] * Smatshape[-1]]
 
-    Smatshape_S1 = S1.S.shape
-    flattened_shape_S1 = [Smatshape_S1[0], Smatshape_S1[-2] * Smatshape_S1[-1]]
+    S2_flattened = torch.transpose(S2.S.view(flattened_shape), 0, 1).to(torch.complex64).to(device)
+    probes_shifted = probes_shifted.to(device)
 
-    for islice in tqdm(
-        range(niterations), desc="Slice: "
-    ):
+    output = np.zeros([*scan_posns.shape[0:2],*gridshape], dtype=float)
+    output[..., -S2.beams[0], -S2.beams[1]] = (
+         (torch.abs(
+                # torch.fft.fft2(
+                    torch.matmul(
+                        probes_shifted.view([*probes_shifted.shape[:-2], np.prod(gridshape)])  , S2_flattened
+                    )
+                # )
+            )**2).cpu().numpy()
+    )
 
-        # Update S1
-        S1.S = S1.S.to(device)
-        S1.Propagate(
-            islice + S_offset, P, T, subslicing=True, batch_size=batch_size, showProgress=False
-        )
+    del S2_flattened
 
-        probes_shifted_expanded_propagated = torch.matmul(
-                                               probes_shifted_expanded.to(device)[..., S1.beams[0], S1.beams[1]], S1.S.view(flattened_shape_S1)
-                                            ).view(probes_shifted_expanded.shape) / np.sqrt(np.prod(Smatshape_S1[-2:]))
-
-        # probes_shifted_expanded_propagated = S1(probes_shifted_expanded)
-        S1.S = S1.S.to('cpu')
+    return output*np.prod(gridshape)
 
 
-        probes_shifted_expanded_propagated = probes_shifted_expanded_propagated.to('cpu')
+def RC_S_specimen_tilt(
+    tilts,
+    showProgress=False,
+    **kwargs,
+):
+    """
+    untested
+    
+    elastic rocking curves using S-matrices
 
+    Parameters
+    ----------
+    tilts: array_like, optional
+        The set of tilts to be included in the final image.
+    tilt_units_individual : string, optional
+        Units of beam tilt, can be 'mrad','pixels' or 'invA'. This is not
+        to be confused with the units used to tilt the entire tilts wave field
+        which is passed into the EFSTEM function.
+    kwargs:
+        Directly passed into EFSTEM_S i.e. everything passed to EFSTEM must be specified as 
+        a kwarg.
+    Returns
+    -------
+    result : (scan_posns, Y,X) array_like
+        Single image with various tilts.
+    """
+    tdisable, tqdm = tqdm_handler(showProgress)
+    tilt_max_x, tilt_max_y, _ = tilts.shape
+
+    # Calculate grid size in Angstrom
+    rsize = np.zeros(3)
+    rsize[:3] = kwargs['structure'].unitcell[:3]
+    rsize[:2] *= np.asarray(kwargs['tiling'])
+    
+    kwargs['probes_shifted'] = torch.from_numpy(
+            np.asarray([[plane_wave_illumination(
+                    kwargs['gridshape'], 
+                    rsize, 
+                    kwargs['eV'], 
+                    qspace=True,
+                )]])
+            ).cpu().type(torch.complex64)
+    
+    efrc_output = np.empty([*tilts.shape, *kwargs['gridshape']])
+
+    kwargs['Hn0'] = [np.zeros(kwargs['gridshape'])]
+    kwargs['ionization_sites'] = [[0,0,0]]
+
+    # Pass in a single ionization site and single unity Hn0 so that this effectively becomes 
+    # an elastic calculation using S-matrices.
+
+    for i in tqdm(range(tilt_max_x), desc="Calc: "):
+        for j in tqdm(range(tilt_max_y), desc="Calc 2: "):
+            kwargs['specimen_tilt'] = -tilts[i, j]
         
-        # Update S2
-        S2.Propagate(
-            niterations - islice - S_offset, P, T, subslicing=True, batch_size=batch_size, showProgress=False, transpose=True,
-        )
-        
-        S2.S = S2.S.to(device)
+            efrc_output[i,j] = EFSTEM_S(
+                                    **kwargs,
+                                )
 
-        if islice != 0 or S_offset:
-            S2.S = torch.fft.ifft2(S2.S)
+            torch.cuda.empty_cache()
 
-        probes_shifted_expanded_propagated = probes_shifted_expanded_propagated.to(device)
+    # EFSTEM_S will return a diffraction pattern for each tilt. We want a bucket
+    # detector.
+    # return np.sum(
+    #         np.asarray(efrc_output).reshape((*tilts.shape[0:2], *kwargs['gridshape']))
+    #     , axis=(-2,-1))
 
+    # EFSTEM_S will return a diffraction patter for each tilt. We want a bucket
+    # detector.
 
-        subslice = islice % nsubslices
-
-        # Find inelastic transitions within this subslice
-        zmin = 0 if subslice == 0 else subslices[subslice - 1]
-        zmax = subslices[subslice]
-
-        atoms_in_slice = np.nonzero(
-            (ionization_sites[:, 2]% 1.0 >= zmin)
-            & (ionization_sites[:, 2]% 1.0 < zmax)
-        )
-
-        if yield_single_layer:
-            wo_S2 = torch.zeros(output.shape)
-
-        for atom in atoms_in_slice[0]:
+    return efrc_output
+    # return np.sum(efrc_output, axis=(-2,-1))
 
 
-            # Shift Hn0s to ionization site
-            p_ = (
-                    torch.from_numpy(ionization_sites[atom, :2] * gridshape)
-                )
 
-            ionization_potentials_shifted_expanded = fourier_shift_torch(
-                                                ionization_potentials, 
-                                                p_, 
-                                                qspace_in=False, 
-                                                qspace_out=False,
-                                            ).unsqueeze(1).unsqueeze(1).to(device)
-
-
-            # Perform elementwise multiplication, psi_n is now order x scan_pos_x x scan_pos_y x gridshape
-            psi_n = probes_shifted_expanded_propagated * ionization_potentials_shifted_expanded
-
-            output[..., -S2.beams[0], -S2.beams[1]] += torch.sum(
-                                 torch.abs(
-                                        # torch.fft.fft2(
-                                            torch.matmul(
-                                               psi_n.view([*psi_n.shape[:-2], np.prod(gridshape)]), torch.transpose(S2.S.view(flattened_shape), 0, 1)
-                                            )
-                                        # )
-                                    )**2
-                            ,dim=0).cpu()
-
-            if yield_single_layer:
-                wo_S2[..., -S2.beams[0], -S2.beams[1]] += torch.sum(
-                             torch.abs(
-                                    torch.fft.fft2(psi_n)[..., -S2.beams[0], -S2.beams[1]]
-                                    # bandwidth_limit_array_torch(psi_n, limit=extended_app / wavev(eV) / 2, qspace_in=False, qspace_out=True)
-                                    # psi_n
-                                )**2
-                        ,dim=0).cpu() / np.prod(gridshape)
-
-        # if yield_single_layer:
-        #     a = torch.clone(output)
-        #     b = torch.clone(wo_S2)
-        #     output *= 0
-        #     wo_S2 *= 0
-
-        #     yield b, a
-
-        ionization_potentials_shifted_expanded = ionization_potentials_shifted_expanded.to('cpu')
-        psi_n = psi_n.to('cpu')
-        torch.cuda.empty_cache()
-
-
-    end_time = time()
-    # print(end_time - start_time)
-
-    if not yield_single_layer:
-        return (output*np.prod(gridshape)).to('cpu').type(torch.float32).numpy()
-
-
-def EFRC_S(
+def EFRC_S_specimen_tilt(
     tilts,
     tilt_units_individual="mrad",
     showProgress=False,
     **kwargs,
 ):
     """
+    untested
+    
     Energy filtered rocking curves using S-matrices
 
     Parameters
@@ -2565,44 +3798,71 @@ def EFRC_S(
     rsize = np.zeros(3)
     rsize[:3] = kwargs['structure'].unitcell[:3]
     rsize[:2] *= np.asarray(kwargs['tiling'])
+    
+    # # Generate set of tilted plane waves
+    # kwargs['probes_shifted'] = torch.from_numpy(
+    #         np.asarray([[plane_wave_illumination(
+    #                 kwargs['gridshape'], 
+    #                 rsize, 
+    #                 kwargs['eV'], 
+    #                 qspace=True,
+    #             )]])
+    #         ).cuda().to(torch.complex64).reshape([np.prod(kwargs['gridshape'])])
+    
+    kwargs['probes_shifted'] = torch.from_numpy(
+            np.asarray([[plane_wave_illumination(
+                    kwargs['gridshape'], 
+                    rsize, 
+                    kwargs['eV'], 
+                    qspace=True,
+                )]])
+            ).cpu().type(torch.complex64)
+    
+    efrc_output = np.empty([*tilts.shape, *kwargs['gridshape']])
 
-    # Generate set of tilted plane waves
-    probes_tilted = torch.empty([*tilts.shape[0:2], *kwargs['gridshape']], dtype=torch.cfloat)
-    for i in tqdm(range(tilt_max_x), desc="Making shifted probes: "):
-            for j in range(tilt_max_y):
-                probes_tilted[i,j] = torch.from_numpy(
-                                        plane_wave_illumination(
-                                                kwargs['gridshape'], 
-                                                rsize, 
-                                                kwargs['eV'], 
-                                                tilt=tilts[i, j], 
-                                                tilt_units=tilt_units_individual, 
-                                                qspace=True,
-                                            )
-                                        )
+    kwargs['Hn0'] = get_transitions(
+            kwargs['Ztarget'], kwargs['n'], kwargs['ell'], kwargs['epsilon'], kwargs['eV'], kwargs['gridshape'], rsize, order=kwargs['order'], contr=kwargs['contr']
+        )
 
-    # Everything gets passed to EFSTEM_S except we replace the probes_shited
-    # with the tilted planewaves.
-    kwargs['probes_shifted'] = probes_tilted
+    # Pass in a single ionization site and single unity Hn0 so that this effectively becomes 
+    # an elastic calculation using S-matrices.
 
-    efrc_output = EFSTEM_S(
-        **kwargs,
-    )
+    for i in tqdm(range(tilt_max_x), desc="Calc: "):
+        for j in tqdm(range(tilt_max_y), desc="Calc 2: "):
+            kwargs['specimen_tilt'] = -tilts[i, j]
+        
+            efrc_output[i,j] = EFSTEM_S(
+                                    **kwargs,
+                                )
+
+            torch.cuda.empty_cache()
+
+    # EFSTEM_S will return a diffraction pattern for each tilt. We want a bucket
+    # detector.
+    # return np.sum(
+    #         np.asarray(efrc_output).reshape((*tilts.shape[0:2], *kwargs['gridshape']))
+    #     , axis=(-2,-1))
 
     # EFSTEM_S will return a diffraction patter for each tilt. We want a bucket
     # detector.
 
-    return np.sum(efrc_output, axis=(-2,-1))
+    return efrc_output
+    # return np.sum(efrc_output, axis=(-2,-1))
 
 
-def RC_S(
+
+
+def EFRC_S(
     tilts,
     tilt_units_individual="mrad",
     showProgress=False,
+    tilts_batch_size=None,
     **kwargs,
 ):
     """
-    Elastic rocking curves using S-matrices
+    untested
+    
+    Energy filtered rocking curves using S-matrices by tilting beams
 
     Parameters
     ----------
@@ -2627,10 +3887,10 @@ def RC_S(
     rsize = np.zeros(3)
     rsize[:3] = kwargs['structure'].unitcell[:3]
     rsize[:2] *= np.asarray(kwargs['tiling'])
-
+    
     # Generate set of tilted plane waves
     probes_tilted = torch.empty([*tilts.shape[0:2], *kwargs['gridshape']], dtype=torch.cfloat)
-    for i in tqdm(range(tilt_max_x), desc="Making shifted probes: "):
+    for i in tqdm(range(tilt_max_x), desc="Making tilted probes: "):
             for j in range(tilt_max_y):
                 probes_tilted[i,j] = torch.from_numpy(
                                         plane_wave_illumination(
@@ -2641,24 +3901,843 @@ def RC_S(
                                                 tilt_units=tilt_units_individual, 
                                                 qspace=True,
                                             )
-                                        )
+                                        ).to('cpu')
 
-    # Everything gets passed to EFSTEM_S except we replace the probes_shited
-    # with the tilted planewaves.
-    kwargs['probes_shifted'] = probes_tilted
+    if tilts_batch_size is None:
+        # Everything in one go
+        tilts_batch_size = tilt_max_x * tilt_max_y
+
+    num_batches = int(np.ceil(np.prod(tilts.shape[0:2]) / tilts_batch_size))
+    probes_tilted_flattened = probes_tilted.reshape((np.prod(tilts.shape[0:2]), *kwargs['gridshape']))
+    probes_tilted_batches = torch.tensor_split(probes_tilted_flattened, num_batches, dim=0)
+
+    efrc_output = []
+
+    kwargs['Hn0'] = get_potentials(
+            kwargs['Ztarget'], kwargs['n'], kwargs['ell'], kwargs['epsilon'], kwargs['eV'], kwargs['gridshape'], kwargs['rsize'], order=kwargs['rsize'], contr=kwargs['contr']
+        )
+
     # Pass in a single ionization site and single unity Hn0 so that this effectively becomes 
     # an elastic calculation using S-matrices.
-    kwargs['ionization_sites'] = np.asarray([[0,0,0]])
-    kwargs['Hn0'] = [np.ones(kwargs['gridshape'])]
 
-    efrc_output = EFSTEM_S(
-        **kwargs,
-    )
+    for i in tqdm(range(len(probes_tilted_batches)), desc="tilt batch"):
+        # Everything gets passed to EFSTEM_S except we replace the probes_shited
+        # with the tilted planewaves.
+        # axis added at start since EFSTEM expects 4d array
+        kwargs['probes_shifted'] = probes_tilted_batches[i][None,...]
+        print(kwargs['probes_shifted'].shape)
+
+
+        efrc_output.append( EFSTEM_S(
+                                **kwargs,
+                            )
+                    )
+        
+        torch.cuda.empty_cache()
+
+    # EFSTEM_S will return a diffraction pattern for each tilt. We want a bucket
+    # detector.
+    return np.sum(
+            np.asarray(efrc_output).reshape((*tilts.shape[0:2], *kwargs['gridshape']))
+        , axis=(-2,-1))
 
     # EFSTEM_S will return a diffraction patter for each tilt. We want a bucket
     # detector.
-    print(efrc_output)
+
     return np.sum(efrc_output, axis=(-2,-1))
+
+
+# def RC_S_beam_tilt(
+#     tilts,
+#     batch_size=20,
+#     tilt_units="mrad",
+#     showProgress=False,
+#     tilts_batch_size=None,
+#     **kwargs,
+# ):
+#     """
+#         untested
+    
+#       Here beam is tilted, not specimen and the detector location is not yet adjusted
+#     Elastic rocking curves using S-matrices
+
+#     Parameters
+#     ----------
+#     tilts: array_like, optional
+#         The set of tilts to be included in the final image.
+#     tilt_units_individual : string, optional
+#         Units of beam tilt, can be 'mrad','pixels' or 'invA'. This is not
+#         to be confused with the units used to tilt the entire tilts wave field
+#         which is passed into the EFSTEM function.
+#     batch_size: int optional
+#         Specifies the number of elements to be calculated at one. The number corresponds
+#         to the number of tilts to be passed in at a time.
+#     kwargs:
+#         Directly passed into EFSTEM_S i.e. everything passed to EFSTEM must be specified as 
+#         a kwarg.
+#     Returns
+#     -------
+#     result : (scan_posns, Y,X) array_like
+#         Single image with various tilts.
+#     """
+#     tdisable, tqdm = tqdm_handler(showProgress)
+#     tilt_max_x, tilt_max_y, _ = tilts.shape
+    
+#     # Calculate grid size in Angstrom
+#     rsize = np.zeros(3)
+#     rsize[:3] = kwargs['structure'].unitcell[:3]
+#     rsize[:2] *= np.asarray(kwargs['tiling'])
+    
+#     pws = torch.empty((*tilts.shape[:2], *kwargs['gridshape']), dtype=torch.complex64)
+#     for i in np.arange(tilt_max_x):
+#         for j in np.arange(tilt_max_y):
+#             pws[i, j] = torch.from_numpy(
+#                         plane_wave_illumination(
+#                                 kwargs['gridshape'], 
+#                                 rsize, 
+#                                 kwargs['eV'], 
+#                                 qspace=True,
+#                                 tilt=tilts[i,j],
+#                             )
+#                         ).to('cpu')
+            
+#     kwargs['probes_shifted'] = pws
+#     kwargs['scan_posns'] = tilts
+    
+#     # Pass in a single ionization site and single unity Hn0 so that this effectively becomes 
+#     # an elastic calculation using S-matrices.
+#     kwargs['Hn0'] = [np.ones(kwargs['gridshape'])]
+#     # place coordinate at final layer for efficiency
+#     # kwargs['coords'] = np.asarray([[0,0,kwargs['thicknesses'] - kwargs['structure'].unitcell[-1]/2]])
+#     kwargs['ionization_sites'] = np.asarray([[0,0,0]])
+#     kwargs['ionization_cutoff'] = None
+#     kwargs['contr'] = 1
+
+#     efrc_output = EFSTEM_S(**kwargs)
+
+#     # return cbeds
+#     return efrc_output
+
+
+def RC_S_beam_tilt(
+    tilts,
+    batch_size=20,
+    tilt_units="mrad",
+    showProgress=False,
+    tilts_batch_size=None,
+    **kwargs,
+):
+    """
+        agrees with MS calc up to some constant (currently unknown) factor
+    
+      Here beam is tilted, not specimen and the detector location is not yet adjusted
+    Elastic rocking curves using S-matrices
+
+    Parameters
+    ----------
+    tilts: array_like, optional
+        The set of tilts to be included in the final image.
+    tilt_units_individual : string, optional
+        Units of beam tilt, can be 'mrad','pixels' or 'invA'. This is not
+        to be confused with the units used to tilt the entire tilts wave field
+        which is passed into the EFSTEM function.
+    batch_size: int optional
+        Specifies the number of elements to be calculated at one. The number corresponds
+        to the number of tilts to be passed in at a time.
+    kwargs:
+        Directly passed into EFSTEM_S i.e. everything passed to EFSTEM must be specified as 
+        a kwarg.
+    Returns
+    -------
+    result : (scan_posns, Y,X) array_like
+        Single image with various tilts.
+    """
+    tdisable, tqdm = tqdm_handler(showProgress)
+    tilt_max_x, tilt_max_y, _ = tilts.shape
+    
+    # Calculate grid size in Angstrom
+    rsize = np.zeros(3)
+    rsize[:3] = kwargs['structure'].unitcell[:3]
+    rsize[:2] *= np.asarray(kwargs['tiling'])
+    
+    pws = torch.empty((*tilts.shape[:2], *kwargs['gridshape']), dtype=torch.complex64)
+    for i in np.arange(tilt_max_x):
+        for j in np.arange(tilt_max_y):
+            pws[i, j] = torch.from_numpy(
+                        plane_wave_illumination(
+                                kwargs['gridshape'], 
+                                rsize, 
+                                kwargs['eV'], 
+                                qspace=True,
+                                tilt=tilts[i,j],
+                            )
+                        ).to('cpu')
+            
+    kwargs['probes_shifted'] = pws
+    kwargs['scan_posns'] = tilts
+    
+    # Pass in a single ionization site and single unity Hn0 so that this effectively becomes 
+    # an elastic calculation using S-matrices.
+    kwargs['Hn0'] = [np.ones(kwargs['gridshape'])]
+    # place coordinate at final layer for efficiency
+    # kwargs['coords'] = np.asarray([[0,0,kwargs['thicknesses'] - kwargs['structure'].unitcell[-1]/2]])
+    kwargs['ionization_sites'] = np.asarray([[0,0,0]])
+    kwargs['ionization_cutoff'] = None
+    kwargs['contr'] = 1
+
+    efrc_output = EFSTEM_S(**kwargs)
+
+    # return cbeds
+    return efrc_output
+
+
+def EFRC_S_beam_tilt(
+    tilts,
+    batch_size=20,
+    tilt_units="mrad",
+    showProgress=False,
+    tilts_batch_size=None,
+    **kwargs,
+):
+    """
+    working. Agrees with EFRC_MS_beam_tilt
+    
+    Here beam is tilted, not specimen and the detector location is not yet adjusted
+    Elastic rocking curves using S-matrices
+
+    Parameters
+    ----------
+    tilts: array_like, optional
+        The set of tilts to be included in the final image.
+    tilt_units_individual : string, optional
+        Units of beam tilt, can be 'mrad','pixels' or 'invA'. This is not
+        to be confused with the units used to tilt the entire tilts wave field
+        which is passed into the EFSTEM function.
+    batch_size: int optional
+        Specifies the number of elements to be calculated at one. The number corresponds
+        to the number of tilts to be passed in at a time.
+    kwargs:
+        Directly passed into EFSTEM_S i.e. everything passed to EFSTEM must be specified as 
+        a kwarg.
+    Returns
+    -------
+    result : (scan_posns, Y,X) array_like
+        Single image with various tilts.
+    """
+    tdisable, tqdm = tqdm_handler(showProgress)
+    tilt_max_x, tilt_max_y, _ = tilts.shape
+    
+    # Calculate grid size in Angstrom
+    rsize = np.zeros(3)
+    rsize[:3] = kwargs['structure'].unitcell[:3]
+    rsize[:2] *= np.asarray(kwargs['tiling'])
+    
+    pws = torch.empty((*tilts.shape[:2], *kwargs['gridshape']), dtype=torch.complex64)
+    for i in np.arange(tilt_max_x):
+        for j in np.arange(tilt_max_y):
+            pws[i, j] = torch.from_numpy(
+                        plane_wave_illumination(
+                                kwargs['gridshape'], 
+                                rsize[:2], 
+                                kwargs['eV'], 
+                                qspace=True,
+                                tilt=tilts[i,j],
+                            )
+                        ).to('cpu')
+            
+    kwargs['probes_shifted'] = pws
+    kwargs['scan_posns'] = tilts
+
+    kwargs['ionization_cutoff'] = None
+    kwargs['contr'] = 1
+
+    efrc_output = EFSTEM_S(**kwargs)
+
+    # return cbeds
+    return efrc_output
+
+def EFRC_MS_beam_tilt(
+    tilts,
+    batch_size=20,
+    tilt_units="mrad",
+    showProgress=False,
+    tilts_batch_size=None,
+    **kwargs,
+):
+    """
+    working. Agrees with EFRC_MS_beam_tilt
+    
+    Here beam is tilted, not specimen and the detector location is not yet adjusted
+    Elastic rocking curves using S-matrices
+
+    Parameters
+    ----------
+    tilts: array_like, optional
+        The set of tilts to be included in the final image.
+    tilt_units_individual : string, optional
+        Units of beam tilt, can be 'mrad','pixels' or 'invA'. This is not
+        to be confused with the units used to tilt the entire tilts wave field
+        which is passed into the EFSTEM function.
+    batch_size: int optional
+        Specifies the number of elements to be calculated at one. The number corresponds
+        to the number of tilts to be passed in at a time.
+    kwargs:
+        Directly passed into EFSTEM_S i.e. everything passed to EFSTEM must be specified as 
+        a kwarg.
+    Returns
+    -------
+    result : (scan_posns, Y,X) array_like
+        Single image with various tilts.
+    """
+    tdisable, tqdm = tqdm_handler(showProgress)
+    tilt_max_x, tilt_max_y, _ = tilts.shape
+    
+    # Calculate grid size in Angstrom
+    rsize = np.zeros(3)
+    rsize[:3] = kwargs['structure'].unitcell[:3]
+    rsize[:2] *= np.asarray(kwargs['tiling'])
+    
+    pws = torch.empty((*tilts.shape[:2], *kwargs['gridshape']), dtype=torch.complex64)
+    for i in np.arange(tilt_max_x):
+        for j in np.arange(tilt_max_y):
+            pws[i, j] = torch.from_numpy(
+                        plane_wave_illumination(
+                                kwargs['gridshape'], 
+                                rsize[:2], 
+                                kwargs['eV'], 
+                                qspace=True,
+                                tilt=tilts[i,j],
+                            )
+                        ).to('cpu')
+            
+    kwargs['probes_shifted'] = pws
+    kwargs['scan_posns'] = tilts
+    
+    # Pass in a single ionization site and single unity Hn0 so that this effectively becomes 
+    # an elastic calculation using S-matrices.
+    # place coordinate at final layer for efficiency
+    # kwargs['coords'] = np.asarray([[0,0,kwargs['thicknesses'] - kwargs['structure'].unitcell[-1]/2]])
+    kwargs['ionization_cutoff'] = None
+    kwargs['contr'] = 1
+
+    efrc_output = EFSTEM_MS(**kwargs)
+
+    # return cbeds
+    return efrc_output
+
+def RC_S_specimen_tilt_v2_from_MS(
+    tilts,
+    batch_size=20,
+    tilt_units="mrad",
+    showProgress=False,
+    tilts_batch_size=None,
+    **kwargs,
+):
+    """
+        untested
+    
+      Here beam is tilted, not specimen and the detector location is not yet adjusted
+    Elastic rocking curves using S-matrices
+
+    Parameters
+    ----------
+    tilts: array_like, optional
+        The set of tilts to be included in the final image.
+    tilt_units_individual : string, optional
+        Units of beam tilt, can be 'mrad','pixels' or 'invA'. This is not
+        to be confused with the units used to tilt the entire tilts wave field
+        which is passed into the EFSTEM function.
+    batch_size: int optional
+        Specifies the number of elements to be calculated at one. The number corresponds
+        to the number of tilts to be passed in at a time.
+    kwargs:
+        Directly passed into EFSTEM_S i.e. everything passed to EFSTEM must be specified as 
+        a kwarg.
+    Returns
+    -------
+    result : (scan_posns, Y,X) array_like
+        Single image with various tilts.
+    """
+    tdisable, tqdm = tqdm_handler(showProgress)
+    tilt_max_x, tilt_max_y, _ = tilts.shape
+    
+    # Calculate grid size in Angstrom
+    rsize = np.zeros(3)
+    rsize[:3] = kwargs['structure'].unitcell[:3]
+    rsize[:2] *= np.asarray(kwargs['tiling'])
+
+    pw = torch.from_numpy(
+            np.asarray([[plane_wave_illumination(
+                    kwargs['gridshape'], 
+                    rsize, 
+                    kwargs['eV'], 
+                    qspace=True,
+                )]])
+            ).to('cpu')
+    kwargs['probes_shifted'] = pw
+    kwargs['scan_posns'] = np.asarray([[[0,0]]])
+    
+    efrc_output = []
+
+    # Pass in a single ionization site and single unity Hn0 so that this effectively becomes 
+    # an elastic calculation using S-matrices.
+    kwargs['Hn0'] = [np.ones(kwargs['gridshape'])]
+    # place coordinate at final layer for efficiency
+    # kwargs['coords'] = np.asarray([[0,0,kwargs['thicknesses'] - kwargs['structure'].unitcell[-1]/2]])
+    kwargs['ionization_sites'] = np.asarray([[0,0,0]])
+    kwargs['ionization_cutoff'] = None
+    kwargs['contr'] = 1
+
+    for i in tqdm(range(tilt_max_x), desc="Calc: "):
+        for j in tqdm(range(tilt_max_y), desc="Calc 2: "):
+
+            kwargs['specimen_tilt'] = -tilts[i, j]
+
+            # return kwargs
+
+            efrc_output.append(EFSTEM_S(**kwargs))
+
+            
+            torch.cuda.empty_cache()
+
+
+    # return cbeds
+    return np.asarray(efrc_output).reshape((*tilts.shape[0:2], *kwargs['gridshape']))
+
+def EFRC_S_specimen_tilt(
+    tilts,
+    batch_size=20,
+    tilt_units="mrad",
+    showProgress=False,
+    tilts_batch_size=None,
+    **kwargs,
+):
+    """
+        untested
+    
+      Here beam is tilted, not specimen and the detector location is not yet adjusted
+    Elastic rocking curves using S-matrices
+
+    Parameters
+    ----------
+    tilts: array_like, optional
+        The set of tilts to be included in the final image.
+    tilt_units_individual : string, optional
+        Units of beam tilt, can be 'mrad','pixels' or 'invA'. This is not
+        to be confused with the units used to tilt the entire tilts wave field
+        which is passed into the EFSTEM function.
+    batch_size: int optional
+        Specifies the number of elements to be calculated at one. The number corresponds
+        to the number of tilts to be passed in at a time.
+    kwargs:
+        Directly passed into EFSTEM_S i.e. everything passed to EFSTEM must be specified as 
+        a kwarg.
+    Returns
+    -------
+    result : (scan_posns, Y,X) array_like
+        Single image with various tilts.
+    """
+    tdisable, tqdm = tqdm_handler(showProgress)
+    tilt_max_x, tilt_max_y, _ = tilts.shape
+
+    # Calculate grid size in Angstrom
+    rsize = np.zeros(3)
+    rsize[:3] = kwargs['structure'].unitcell[:3]
+    rsize[:2] *= np.asarray(kwargs['tiling'])
+
+    pw = torch.from_numpy(
+            np.asarray([[plane_wave_illumination(
+                    kwargs['gridshape'], 
+                    rsize, 
+                    kwargs['eV'], 
+                    qspace=True,
+                )]])
+            ).to('cpu')
+
+    efrc_output = np.zeros([*tilts.shape[0:2],*kwargs['gridshape']])
+
+    kwargs['contr'] = 1
+    kwargs['probes_shifted'] = pw
+    # kwargs['scan_posns'] = np.asarray([[[0,0]]])
+    kwargs['ionization_cutoff'] = None
+
+    for i in tqdm(range(tilt_max_x), desc="Calc: "):
+        for j in tqdm(range(tilt_max_y), desc="Calc 2: "):
+            kwargs['specimen_tilt'] = -tilts[i, j]
+
+            efrc_output[i,j] = EFSTEM_S(**kwargs)
+  
+            torch.cuda.empty_cache()
+
+
+    # return cbeds
+    return efrc_output
+    # return np.asarray(efrc_output).reshape((*tilts.shape[0:2], *kwargs['gridshape']))
+
+
+def RC_S_specimen_tilt(
+    tilts,
+    batch_size=20,
+    tilt_units="mrad",
+    showProgress=False,
+    tilts_batch_size=None,
+    **kwargs,
+):
+    """
+        untested
+    
+      Here beam is tilted, not specimen and the detector location is not yet adjusted
+    Elastic rocking curves using S-matrices
+
+    Parameters
+    ----------
+    tilts: array_like, optional
+        The set of tilts to be included in the final image.
+    tilt_units_individual : string, optional
+        Units of beam tilt, can be 'mrad','pixels' or 'invA'. This is not
+        to be confused with the units used to tilt the entire tilts wave field
+        which is passed into the EFSTEM function.
+    batch_size: int optional
+        Specifies the number of elements to be calculated at one. The number corresponds
+        to the number of tilts to be passed in at a time.
+    kwargs:
+        Directly passed into EFSTEM_S i.e. everything passed to EFSTEM must be specified as 
+        a kwarg.
+    Returns
+    -------
+    result : (scan_posns, Y,X) array_like
+        Single image with various tilts.
+    """
+    tdisable, tqdm = tqdm_handler(showProgress)
+    tilt_max_x, tilt_max_y, _ = tilts.shape
+
+    # Calculate grid size in Angstrom
+    rsize = np.zeros(3)
+    rsize[:3] = kwargs['structure'].unitcell[:3]
+    rsize[:2] *= np.asarray(kwargs['tiling'])
+
+    pw = torch.from_numpy(
+            np.asarray([[plane_wave_illumination(
+                    kwargs['gridshape'], 
+                    rsize, 
+                    kwargs['eV'], 
+                    qspace=True,
+                )]])
+            ).to('cpu')
+
+    efrc_output = np.zeros([*tilts.shape[0:2],*kwargs['gridshape']])
+
+    kwargs['Hn0'] = [np.ones(kwargs['gridshape'])]
+    kwargs['ionization_sites'] = np.asarray([[0,0,0]])
+    kwargs['contr'] = 1
+    # kwargs['probes_shifted'] = pw
+    kwargs['scan_posns'] = np.asarray([[[0,0]]])
+    kwargs['ionization_cutoff'] = None
+
+    for i in tqdm(range(tilt_max_x), desc="Calc: "):
+        for j in tqdm(range(tilt_max_y), desc="Calc 2: "):
+            kwargs['specimen_tilt'] = -tilts[i, j]
+
+            # P, T = multislice_precursor(
+            #     structure=kwargs['structure'],
+            #     gridshape=kwargs['gridshape'],
+            #     eV=kwargs['eV'],
+            #     subslices=kwargs['subslices'],
+            #     tiling=kwargs['tiling'],
+            #     nT=kwargs['nT'],
+            #     showProgress=False,
+            #     specimen_tilt=kwargs['specimen_tilt'],
+            #     tilt_units=tilt_units,
+            #     # displacements=False,
+            # )
+
+            # kwargs['P'] = P
+            # kwargs['T'] = T
+
+            # return kwargs
+
+            efrc_output[i,j] = EFSTEM_S(**kwargs)
+  
+            torch.cuda.empty_cache()
+
+
+    # return cbeds
+    return efrc_output
+    # return np.asarray(efrc_output).reshape((*tilts.shape[0:2], *kwargs['gridshape']))
+
+
+
+def RC_MS_beam_tilt(
+    tilts,
+    showProgress=False,
+    **kwargs,
+):
+    """
+    tested: works
+    
+      Here beam is tilted, not specimen and the detector location is not yet adjusted
+    Elastic rocking curves using S-matrices
+
+    Parameters
+    ----------
+    tilts: array_like, optional
+        The set of tilts to be included in the final image.
+    kwargs:
+        Directly passed into EFSTEM_S i.e. everything passed to EFSTEM must be specified as 
+        a kwarg.
+    Returns
+    -------
+    result : (scan_posns, Y,X) array_like
+        Single image with various tilts.
+    """
+    tdisable, tqdm = tqdm_handler(showProgress)
+    tilt_max_x, tilt_max_y, _ = tilts.shape
+    
+    # Calculate grid size in Angstrom
+    rsize = np.zeros(3)
+    rsize[:3] = kwargs['structure'].unitcell[:3]
+    rsize[:2] *= np.asarray(kwargs['tiling'])
+
+    pws = torch.empty((*tilts.shape[:2], *kwargs['gridshape']), dtype=torch.complex64)
+    for i in np.arange(tilt_max_x):
+        for j in np.arange(tilt_max_y):
+            pws[i, j] = torch.from_numpy(
+                        plane_wave_illumination(
+                                kwargs['gridshape'], 
+                                rsize, 
+                                kwargs['eV'], 
+                                qspace=True,
+                                tilt=tilts[i,j],
+                            )
+                        ).to('cpu')
+    kwargs['probes_shifted'] = pws
+    kwargs['scan_posns'] = tilts
+    
+    # Pass in a single ionization site and single unity Hn0 so that this effectively becomes 
+    # an elastic calculation using S-matrices.
+    kwargs['Hn0'] = [np.ones(kwargs['gridshape'])]
+    # place coordinate at final layer for efficiency
+    # kwargs['coords'] = np.asarray([[0,0,kwargs['thicknesses'] - kwargs['structure'].unitcell[-1]/2]])
+    kwargs['coords'] = np.asarray([[0,0,0]])
+    kwargs['ionization_cutoff'] = None
+    kwargs['contr'] = 1
+
+    efrc_output = EFSTEM_MS(**kwargs)
+
+    # return cbeds
+    return np.asarray(efrc_output).reshape((*tilts.shape[0:2], *kwargs['gridshape']))
+
+
+def worker_wrapper(kwargs):
+    # P, T = multislice_precursor(
+    #     structure=kwargs['structure'],
+    #     gridshape=kwargs['gridshape'],
+    #     eV=kwargs['eV'],
+    #     subslices=kwargs['subslices'],
+    #     tiling=kwargs['tiling'],
+    #     nT=kwargs['nT'],
+    #     showProgress=False,
+    #     specimen_tilt=kwargs['specimen_tilt'],
+    #     tilt_units="mrad",
+    #     # displacements=False,
+    # )
+    
+    # kwargs['P'] = P
+    # kwargs['T'] = T
+
+    return EFSTEM_MS(**kwargs)
+
+def RC_MS_specimen_tilt(
+    tilts,
+    showProgress=False,
+    **kwargs,
+):
+    """
+    tested: fails
+    
+      Here beam is tilted, not specimen and the detector location is not yet adjusted
+    Elastic rocking curves using S-matrices
+
+    Parameters
+    ----------
+    tilts: array_like, optional
+        The set of tilts to be included in the final image.
+    kwargs:
+        Directly passed into EFSTEM_S i.e. everything passed to EFSTEM must be specified as 
+        a kwarg.
+    Returns
+    -------
+    result : (scan_posns, Y,X) array_like
+        Single image with various tilts.
+    """
+    tdisable, tqdm = tqdm_handler(showProgress)
+    tilt_max_x, tilt_max_y, _ = tilts.shape
+    
+    # Calculate grid size in Angstrom
+    rsize = np.zeros(3)
+    rsize[:3] = kwargs['structure'].unitcell[:3]
+    rsize[:2] *= np.asarray(kwargs['tiling'])
+
+    pw = torch.from_numpy(
+            plane_wave_illumination(
+                    kwargs['gridshape'], 
+                    rsize, 
+                    kwargs['eV'], 
+                    qspace=True,
+                )
+            ).to('cpu')
+    # kwargs['probes_shifted'] = np.asarray([[pw]])
+    kwargs['scan_posns'] = np.asarray([[[0,0]]])
+    
+    efrc_output = []
+
+    # Pass in a single ionization site and single unity Hn0 so that this effectively becomes 
+    # an elastic calculation using S-matrices.
+    kwargs['Hn0'] = [np.ones(kwargs['gridshape'])]
+    # place coordinate at final layer for efficiency
+    # kwargs['coords'] = np.asarray([[0,0,kwargs['thicknesses'] - kwargs['structure'].unitcell[-1]/2]])
+    kwargs['coords'] = np.asarray([[0,0,0]])
+    kwargs['ionization_cutoff'] = None
+    kwargs['contr'] = 1
+
+    # import multiprocessing as mp
+    
+    # NUMBER_OF_CORES = 10
+    # pool = mp.Pool(NUMBER_OF_CORES)
+
+    # kwargs_list = []
+    # import copy
+    # for i in range(tilt_max_x * tilt_max_y):
+    #     tmp = copy.deepcopy(kwargs)
+    #     tmp['specimen_tilt'] = -tilts.reshape((tilt_max_x * tilt_max_y, 2))[i]
+    #     kwargs_list.append(tmp)
+    # # return kwargs_list
+    # efrc_output = pool.map(worker_wrapper, kwargs_list)
+    # pool.close()
+    # pool.join()
+
+    # kwargs['specimen_tilt'] = -tilts[0][0]
+    # efrc_output = worker_wrapper(kwargs)
+
+    for i in tqdm(range(tilt_max_x), desc="Calc: "):
+        for j in range(tilt_max_y):
+            # Everything gets passed to EFSTEM_MS except we replace the probes_shited
+            # with the tilted planewaves.
+            # axis added at start since EFSTEM expects 4d array
+            kwargs['specimen_tilt'] = -tilts[i, j]
+
+            efrc_output.append( EFSTEM_MS(
+                                    **kwargs,
+                                )
+                        )
+                                    
+            torch.cuda.empty_cache()
+
+    # EFSTEM_S will return a diffraction pattern for each tilt. We want a bucket
+    # detector.
+    # return np.sum(
+    #         np.asarray(efrc_output).reshape((*tilts.shape[0:2], *kwargs['gridshape']))
+    #     , axis=(-2,-1))
+        
+    # point detector in the forwards direction
+    # return (
+    #     np.asarray(efrc_output).reshape((*tilts.shape[0:2], *kwargs['gridshape']))[:,:,0,0]
+    # )
+
+    # return cbeds
+    return np.asarray(efrc_output).reshape((*tilts.shape[0:2], *kwargs['gridshape']))
+
+
+def EFRC_MS_specimen_tilt(
+    tilts,
+    showProgress=False,
+    **kwargs,
+):
+    """
+      Here beam is tilted, not specimen and the detector location is not yet adjusted
+    Elastic rocking curves using S-matrices
+
+    Parameters
+    ----------
+    tilts: array_like, optional
+        The set of tilts to be included in the final image.
+    kwargs:
+        Directly passed into EFSTEM_S i.e. everything passed to EFSTEM must be specified as 
+        a kwarg.
+    Returns
+    -------
+    result : (scan_posns, Y,X) array_like
+        Single image with various tilts.
+    """
+    tdisable, tqdm = tqdm_handler(showProgress)
+    tilt_max_x, tilt_max_y, _ = tilts.shape
+
+    # Calculate grid size in Angstrom
+    rsize = np.zeros(3)
+    rsize[:3] = kwargs['structure'].unitcell[:3]
+    rsize[:2] *= np.asarray(kwargs['tiling'])
+
+    pw = torch.from_numpy(
+            plane_wave_illumination(
+                    kwargs['gridshape'], 
+                    rsize, 
+                    kwargs['eV'], 
+                    qspace=True,
+                )
+            ).to('cpu')
+    kwargs['probes_shifted'] = np.asarray([[pw]])
+    kwargs['scan_posns'] = np.asarray([[[0,0]]])
+    
+    efrc_output = []
+
+    # Pass in a single ionization site and single unity Hn0 so that this effectively becomes 
+    # an elastic calculation using S-matrices.
+    # place coordinate at final layer for efficiency
+    kwargs['ionization_cutoff'] = None
+
+    # import multiprocessing as mp
+    
+    # NUMBER_OF_CORES = 10
+    # pool = mp.Pool(NUMBER_OF_CORES)
+
+    # kwargs_list = [kwargs] * tilt_max_x * tilt_max_y
+
+    # for i, kwarg in enumerate(kwargs_list):
+    #     kwarg['specimen_tilt'] = -tilts.reshape((tilt_max_x * tilt_max_y, 2))[i]
+
+    # efrc_output = pool.map(worker_wrapper, kwargs_list)
+    # pool.close()
+    # pool.join()
+
+    for i in tqdm(range(tilt_max_x), desc="Calc: "):
+        for j in range(tilt_max_y):
+            # Everything gets passed to EFSTEM_MS except we replace the probes_shited
+            # with the tilted planewaves.
+            # axis added at start since EFSTEM expects 4d array
+            kwargs['specimen_tilt'] = -tilts[i, j]
+
+            efrc_output.append( EFSTEM_MS(
+                                    **kwargs,
+                                )
+                        )
+                                    
+            torch.cuda.empty_cache()
+
+
+    # EFSTEM_S will return a diffraction pattern for each tilt. We want a bucket
+    # detector.
+    # return np.sum(
+    #         np.asarray(efrc_output).reshape((*tilts.shape[0:2], *kwargs['gridshape']))
+    #     , axis=(-2,-1))
+        
+    # point detector in the forwards direction
+    # return (
+    #     np.asarray(efrc_output).reshape((*tilts.shape[0:2], *kwargs['gridshape']))[:,:,0,0]
+    # )
+        
+    # return cbeds
+    return np.asarray(efrc_output).reshape((*tilts.shape[0:2], *kwargs['gridshape']))
+
 
 def CoM(
     STEM_images,

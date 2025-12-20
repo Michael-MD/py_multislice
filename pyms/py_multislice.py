@@ -300,7 +300,6 @@ def multislice(
                 value[0:batch_size] = torch.sum(torch.fft.fftn(modpsisq, dim=d_) * Veff[isignal,subslice,:,:], dim=d_)
                 crosssec[isignal,0:batch_size] += value.cpu().numpy().real
 
-
         # Pick random phase grating
         it = r.randint(0, nT)
 
@@ -315,6 +314,7 @@ def multislice(
         # there is the option of randomly shifting it around to
         # generate "more" psuedo-random transmission functions
         def shift(array, tiling, dim):
+            return array
             if tiling == 1:
                 # No shift
                 return array
@@ -657,6 +657,7 @@ def generate_probe_spread_plot(
     nslices=None,
     nT = 1,
     showProgress = True,
+    aberrations=[],
 ):
     """
     Generate probe spread plot to assist with selection of appropriate multislice grid.
@@ -737,7 +738,7 @@ def generate_probe_spread_plot(
 
     # Calculate focused STEM probe
     probe = focused_probe(
-        gridshape, structure.unitcell[:2] * np.asarray(tiling), eV, app, df=df
+        gridshape, structure.unitcell[:2] * np.asarray(tiling), eV, app, df=df, aberrations=aberrations
     )
     pos = np.asarray(probe_posn) / np.asarray(tiling)
     from .utils import fourier_shift, fourier_interpolate
@@ -835,6 +836,7 @@ def STEM(
     tiling=[1, 1],
     seed=None,
     showProgress=True,
+    precalc_probes=None,
     method_args=(),
     method_kwargs={},
     STEM_image=None,
@@ -915,6 +917,10 @@ def STEM(
         frozen phonon iterations.
     Veff: (nelements,nsubslices,Y,X) complex torch.tensor, optional
         Effective scattering potential (μ's) for EELS and/or EDX
+    precalc_probes : default = None:
+        Precalculated set of probes to be used, if this is not None then scan_posns is 
+        ignored. The probes which are passed in must be in receprocal space.
+
 
     Returns
     -------
@@ -1024,22 +1030,26 @@ def STEM(
         desc="Probe positions",
     ):
 
-        # Make shifted probes
         scan_index = np.arange(
             i * batch_size, min((i + 1) * batch_size, nscantot), dtype=int
         )
 
-        # The shift operator array array will be of size batch_size x Y x X
-        probes = fourier_shift_array(
-            gridshape,
-            scan_posn[scan_index],
-            dtype=dtype,
-            device=device,
-            units="fractional",
-        )
+        if precalc_probes is None:
+            # Make shifted probes
 
-        # Apply shift to original probe
-        probes = probe_.view(1, *probe_.size()) * probes
+            # The shift operator array array will be of size batch_size x Y x X
+            probes = fourier_shift_array(
+                gridshape,
+                scan_posn[scan_index],
+                dtype=dtype,
+                device=device,
+                units="fractional",
+            )
+
+            # Apply shift to original probe
+            probes = probe_.view(1, *probe_.size()) * probes
+        else:
+            probes = precalc_probes[scan_index]
 
         if Veff is not None:
             crosssec = np.zeros((nsignals,len(scan_index)))
@@ -1247,6 +1257,7 @@ class scattering_matrix:
         # Take beams inside the aperture and every nth beam where n is the
         # PRISM "interpolation" factor
         q = q_space_array(gridshape, rsize)
+        
         inside_aperture = np.less_equal(q[0] ** 2 + q[1] ** 2, self.alpha_ ** 2)
         mody, modx = [
             np.mod(np.fft.fftfreq(x, 1 / x).astype(int), p) == 0
@@ -1510,6 +1521,7 @@ class scattering_matrix:
             if self.GPU_streaming:
                 psi = ensure_torch_array(psi, dtype=self.dtype).to("cuda")
 
+
             output = multislice(
                 psi[: beams.shape[0]],
                 slices,
@@ -1556,7 +1568,7 @@ class scattering_matrix:
         ]
         return crop_
 
-    def __call__(self, probes, nslices, posn=None, Smat=None, scan_transform=None, Veff = None):
+    def __call__(self, probes=None, posn=None, Smat=None, scan_transform=None, Veff=None):
         """
         Calculate exit-surface waves function using the scattering matrix.
 
@@ -1565,8 +1577,6 @@ class scattering_matrix:
         probes : (N,Y,X,2) torch.array
             Input wave functions to calculate exit surface wave functions from
             must be in Diffraction space
-        nslices :
-            Does nothing, only there to match call signature for STEM routine
         posn : array_like (N,2)
             Positions of
         S : array_like (Nbeams,Y,X,2)
@@ -1688,7 +1698,7 @@ class scattering_matrix:
                         p = probe[self.beams[0], self.beams[1]].view(self.nbeams, 1, 1)
                         outview += torch.sum(p * sview, axis=0)
                 else:
-                    output += torch.matmul(
+                    out += torch.matmul(
                         probe[self.beams[0], self.beams[1]], Smat.view(flattened_shape)
                     ).view(Smatshape[1:])
 

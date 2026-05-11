@@ -5,6 +5,7 @@ A collection of functions and classes for reading in and manipulating structures
 and creating potential arrays for multislice simulation.
 """
 
+import pathlib
 import itertools
 import ase
 import numpy as np
@@ -20,6 +21,7 @@ from .atomic_scattering_params import (
     EELS_EDX_1s_data,
     EELS_EDX_2s_data,
     EELS_EDX_2p_data,
+    LyonRusz_magnetics_dict,
 )
 from .Probe import wavev, relativistic_mass_correction
 from .utils.numpy_utils import q_space_array, ensure_array
@@ -31,6 +33,10 @@ from .utils.torch_utils import (
 )
 from . import _float, _int, _uint
 import scipy.special as sc
+from pyms.fprime_WarwickMicroscopy import interpfprime
+import json
+
+device = 'cuda' if torch.cuda.is_available() else 'cpu'
 
 
 def remove_common_factors(nums):
@@ -144,8 +150,8 @@ def calculate_scattering_factors(gridshape, gridsize, elements):
 
     # Loop over unique elements
     for ielement, element in enumerate(elements):
-        fe[ielement, :, :] = electron_scattering_factor(element, gsq)
-
+        # fe[ielement, :, :] = electron_scattering_factor(element, gsq)
+        fe[ielement, :, :] = electron_scattering_factor(int(element[0]), gsq)
     return fe
 
 
@@ -264,7 +270,7 @@ class structure:
         Short description of the object of output purposes
     """
 
-    def __init__(self, unitcell, atoms, dwf, occ=None, Title="", EPS=1e-2):
+    def __init__(self, unitcell, atoms, dwf, occ=None, ionicity = None, magmom = None, Title="", EPS=1e-2):
         """
         Initialize a structure object with necessary variables.
 
@@ -321,8 +327,21 @@ class structure:
         if dwf is None:
             dwf = np.ones(natoms) * 0.01
 
+        if ionicity is None:
+            ionicity = np.zeros(natoms)
+
+        if magmom is None:
+            magmom = np.zeros(natoms,3)
+
+        # SWAP X-Y COORDINATES: will make y rows, x columns, and z into screen
+        new_order = [1,0,2,3]
+        self.unitcell = self.unitcell[new_order[:3]]
+        atoms = atoms[:,new_order]
+        magmom = magmom[:,new_order[:3]]
+
         self.atoms = np.concatenate(
-            [atoms, occ.reshape(natoms, 1), np.asarray(dwf).reshape(natoms, 1)], axis=1
+           [atoms, occ.reshape(natoms, 1), np.asarray(dwf).reshape(natoms, 1), 
+            np.asarray(ionicity).reshape(natoms, 1),np.asarray(magmom).reshape(natoms, 3)], axis=1
         )
         self.Title = Title
 
@@ -345,6 +364,12 @@ class structure:
         # Check if there is any fractional occupancy of atom sites in
         # the sample
         self.fractional_occupancy = np.any(np.abs(self.atoms[:, 4] - 1.0) > 1e-3)
+
+        # Check if there is any ionicity requested for atoms in the sample
+        self.ionicity = np.any(np.abs(self.atoms[:, 6]) > 0.5)
+
+        # Check if there is any magnetic moments requested for atoms in the sample
+        self.magnetic = np.any(np.abs(self.atoms[:, 7:9]) > 0.5)
 
     @classmethod
     def from_materials_project_api(cls, MPid, MPIkey):
@@ -413,116 +438,166 @@ class structure:
             An optional transformation matrix to be applied to the unit cell
             and the atomic coordinates
         """
-        f = open(fnam, "r")
+        fnam = pathlib.Path(fnam)
 
-        ext = splitext(fnam)[1].lower()
+        with open(fnam) as f:
+            print('Reading crystal file...')
+            # Read title
+            Title = f.readline().strip()
+            is_magnetic = False
+            is_ionic = False
+            nparams_per_atom = 6 # Used later for consistency check
+            if 'magnetic' in Title:
+                is_magnetic = True
+                nparams_per_atom += 3
+                print('dealing with magnetic properties')
+            if 'ionic' in Title:
+                is_ionic = True
+                nparams_per_atom += 1
+                print('dealing with ionic properties')
 
-        # Read title
-        Title = f.readline().strip()
+            if fnam.suffix == ".p1":
+                assert (not is_magnetic) & (not is_ionic), \
+                    f'.p1 files are not supported for ionic and magnetic simulations.'
 
-        if ext == ".p1":
+                # I have no idea what the second line in the p1 file format means
+                # so ignore it
+                f.readline()
 
-            # I have no idea what the second line in the p1 file format means
-            # so ignore it
-            f.readline()
+                # Get unit cell vector - WARNING assume an orthorhombic unit cell
+                unitcell = np.loadtxt(f, max_rows=3, dtype=_float)
 
-            # Get unit cell vector - WARNING assume an orthorhombic unit cell
-            unitcell = np.loadtxt(f, max_rows=3, dtype=_float)
+                # Get the atomic symbol of each element
+                atomtypes = np.loadtxt(f, max_rows=1, dtype=str, ndmin=1)  # noqa
 
-            # Get the atomic symbol of each element
-            atomtypes = np.loadtxt(f, max_rows=1, dtype=str, ndmin=1)  # noqa
+                # Get the number of atoms of each type
+                natoms = np.loadtxt(f, max_rows=1, dtype=int, ndmin=1)
 
-            # Get the number of atoms of each type
-            natoms = np.loadtxt(f, max_rows=1, dtype=int, ndmin=1)
+                # Skip empty line
+                f.readline()
 
-            # Skip empty line
-            f.readline()
+                # Total number of atoms
+                totnatoms = np.sum(natoms)
+                # Initialize array containing atomic information
+                atoms = np.zeros((totnatoms, 6))
+                dwf = np.zeros((totnatoms,))
+                occ = np.zeros((totnatoms,))
+                ionicity = np.zeros((totnatoms,))
+                magmom = np.zeros((totnatoms,3))
 
-            # Total number of atoms
-            totnatoms = np.sum(natoms)
-            # Initialize array containing atomic information
-            atoms = np.zeros((totnatoms, 6))
-            dwf = np.zeros((totnatoms,))
-            occ = np.zeros((totnatoms,))
-
-            for i in range(totnatoms):
-                atominfo = split(r"\s+", f.readline().strip())[:6]
-                # First three entries are the atomic coordinates
-                atoms[i, :3] = np.asarray(atominfo[:3], dtype=_float)
-                # Fourth entry is the atomic symbol
-                atoms[i, 3] = atomic_symbol.index(
-                    match("([A-Za-z]+)", atominfo[3]).group(0)
-                )
-                # Final entries are the fractional occupancy and the temperature
-                # (Debye-Waller) factor
-                occ[i] = atominfo[4]
-                dwf[i] = atominfo[5]
-
-        elif ext == ".xyz":
-            # Read in unit cell dimensions
-            unitcell = np.asarray(
-                [float(x) for x in split(r"\s+", f.readline().strip())[:3]]
-            )
-
-            atoms = []
-            for line in f:
-
-                # Look for end of file marker
-                if line.strip() == "-1":
-                    break
-                # Otherwise parse line
-                atoms.append(
-                    np.array([float(x) for x in split(r"\s+", line.strip())[:6]])
-                )
-
-            # Now stack all atoms into numpy array
-            atoms_ = np.stack(atoms, axis=0)
-
-            # Rearrange columns of numpy array to match standard
-            totnatoms = atoms_.shape[0]
-            atoms = np.zeros((totnatoms, 4))
-            # Atomic coordinates
-            atoms[:, :3] = atoms_[:, 1:4]
-            # Atomic numbers (Z)
-            atoms[:, 3] = atoms_[:, 0]
-            # Fractional occupancy and Debye-Waller (temperature) factor
-            dwf = atoms_[:, 5]
-            occ = atoms_[:, 4]
-        elif ext == ".xtl":
-            # Read in unit cell dimensions
-            unitcell = np.asarray(
-                [float(x) for x in split(r"\s+", f.readline().strip())[:3]]
-            )
-
-            keV = float(f.readline().split("\n")[0])
-
-            # Read in number of elements in structure file
-            ntypes = int(f.readline().strip())
-
-            atoms = np.zeros((1, 6))
-            for i in range(ntypes):
-                symb = f.readline().strip()
-                line = f.readline().split()
-                no_atoms = int(line[0])
-                Z, occ, dwf = [float(x) for x in line[1:]]
-                posnlist = []
-                for j in range(no_atoms):
-                    posnlist.append(
-                        [float(x) for x in f.readline().split()] + [Z, occ, dwf]
+                for i in range(totnatoms):
+                    atominfo = split(r"\s+", f.readline().strip())[:6]
+                    # First three entries are the atomic coordinates
+                    atoms[i, :3] = np.asarray(atominfo[:3], dtype=_float)
+                    # Fourth entry is the atomic symbol
+                    atoms[i, 3] = atomic_symbol.index(
+                        match("([A-Za-z]+)", atominfo[3]).group(0)
                     )
-                atoms = np.vstack([atoms, posnlist])
+                    # Final entries are the fractional occupancy and the temperature
+                    # (Debye-Waller) factor
+                    occ[i] = atominfo[4]
+                    dwf[i] = atominfo[5]
+                    ionicity[i] = 0 # Force zero as not supported by this file format
+                    magmom[i,:] = 0. # Force zero as not supported by this file format
 
-            # Fractional occupancy and Debye-Waller (temperature) factor
-            occ = atoms[1:, 4]
-            dwf = atoms[1:, 5]
-            # Reduce array to (x, y, z, Z) for fractional coordinates (x,y,z) and atomic number Z
-            atoms = atoms[1:, :4]
-        else:
-            print("File extension: {0} not recognized".format(ext))
-            return None
+            elif fnam.suffix == ".xyz":
 
-        # Close file
-        f.close()
+                # Read in unit cell dimensions
+                unitcell = np.asarray(
+                    [float(x) for x in split(r"\s+", f.readline().strip())[:3]]
+                )
+
+                atoms_in = []
+                for lcount, line in enumerate(f):
+    
+                    # Look for end of file marker
+                    if line.strip() == "-1":
+                        break
+                    # Otherwise parse line
+                    params_expected = np.zeros(nparams_per_atom)
+                    params = [float(x) for x in split(r"\s+", line.strip())]
+
+                    if len(params) > nparams_per_atom: # Consistency check. Will only take first nparams_per_atom
+                        print(f'WARNING about xyz file: the row {lcount + 1}'
+                               f' has {len(params)} entries, but' 
+                               f' the title suggests {nparams_per_atom}.' 
+                               r' Use words Magnetic or Ionic in the title if intended.')
+                        print(f'line: {line}')
+                        params = params[:nparams_per_atom]
+                    params_expected[:len(params)] = params
+                    atoms_in.append(params_expected)
+                
+                # Convert list of lists into numpy array
+                atoms_in = np.array(atoms_in)
+                # if (not is_magnetic) & (not is_ionic):
+                #     if atoms_in.shape[1] > 6:
+                #         print('-'*80)
+                #         print('WARNING: the rows have more than 6 numbers but'
+                #               ' the title does not state magnetic or ionic.')
+                #         print('-'*80)
+
+                # Will now force all ten params (i.e. if ionicity and/or magnetic moment info not provided, assign to zero)
+                atoms_ = np.zeros((len(atoms_in), 10))
+                atoms_[:, :6] = atoms_in[:, :6].copy()
+                if is_ionic:
+                    atoms_[:, 6] = atoms_in[:, 6].copy()
+                    if is_magnetic:
+                        atoms_[:, 7:10] = atoms_in[:, 7:10].copy()
+                else:
+                    if is_magnetic:
+                        atoms_[:, 7:10] = atoms_in[:, 6:9].copy()
+
+                # Rearrange columns of numpy array to match standard
+                totnatoms = atoms_.shape[0]
+                atoms = np.zeros((totnatoms, 4))
+                # Atomic coordinates
+                atoms[:, :3] = atoms_[:, 1:4]
+                # Atomic numbers (Z)
+                atoms[:, 3] = atoms_[:, 0]
+                # Fractional occupancy and Debye-Waller (temperature) factor
+                dwf = atoms_[:, 5]
+                occ = atoms_[:, 4]
+                ionicity = atoms_[:, 6]
+                magmom = atoms_[:, 7:]
+
+            elif fnam.suffix == ".xtl":
+                assert (not is_magnetic) & (not is_ionic), \
+                    f'.xtl files are not supported for ionic and magnetic simulations.'
+
+                # Read in unit cell dimensions
+                unitcell = np.asarray(
+                    [float(x) for x in split(r"\s+", f.readline().strip())[:3]]
+                )
+
+                keV = float(f.readline().split("\n")[0])
+
+                # Read in number of elements in structure file
+                ntypes = int(f.readline().strip())
+
+                atoms = np.zeros((1, 6))
+                for i in range(ntypes):
+                    symb = f.readline().strip()
+                    line = f.readline().split()
+                    no_atoms = int(line[0])
+                    Z, occ, dwf = [float(x) for x in line[1:]]
+                    posnlist = []
+                    for j in range(no_atoms):
+                        posnlist.append(
+                            [float(x) for x in f.readline().split()] + [Z, occ, dwf]
+                        )
+                    atoms = np.vstack([atoms, posnlist])
+
+                # Fractional occupancy and Debye-Waller (temperature) factor
+                occ = atoms[1:, 4]
+                dwf = atoms[1:, 5]
+                # Ionicity and magnetic moments not handled in this file format, so set to zero
+                ionicity = np.zeros(dwf.shape)
+                magmom = np.zeros(dwf.shape)
+                # Reduce array to (x, y, z, Z) for fractional coordinates (x,y,z) and atomic number Z
+                atoms = atoms[1:, :4]
+            else:
+                print("File extension: {0} not recognized".format(fnam.suffix))
+                return None
 
         # If temperature factors are given in any other format than mean square
         # (ums) convert to mean square. Acceptable formats are crystallographic
@@ -552,7 +627,7 @@ class structure:
             # Apply inverse of unit cell
             atoms[:, :3] = (np.linalg.inv(unitcell) @ atoms[:, :3].T).T
 
-        return cls(unitcell, atoms[:, :4], dwf, occ, Title, EPS=EPS)
+        return cls(unitcell, atoms[:, :4], dwf, occ, ionicity, magmom, Title, EPS=EPS)
 
     @classmethod
     def from_ase_cluster(cls, asecell, occupancy=None, Title="", dwf=None):
@@ -785,6 +860,7 @@ class structure:
     def make_potential(
         self,
         pixels,
+        eV,
         subslices=[1.0],
         tiling=[1, 1],
         displacements=True,
@@ -859,10 +935,13 @@ class structure:
         pixperA = np.asarray(pixels_) / np.asarray(self.unitcell[:2]) / tiling_
 
         # Get a list of unique atomic elements
-        elements = list(set(np.asarray(self.atoms[:, 3], dtype=_int)))
+        # elements = list(set(np.asarray(self.atoms[:, 3], dtype=_int)))
+        # Note: now unique is defined by having same atomic number, ionicity and magnetic moment
+        elements_ionmu, ielement_np = np.unique(self.atoms[:, [3,6,7,8,9]],axis=0,
+            return_inverse=True)
 
         # Get number of unique atomic elements
-        nelements = len(elements)
+        nelements = len(elements_ionmu)
         nsubslices = len(sblce)
         # Build list of equivalent sites if Fractional occupancy is to be
         # taken into account
@@ -895,13 +974,16 @@ class structure:
 
         # Construct a map of which atom corresponds to which element
         element_stride = nsubslices * slice_stride
+        # ielement = torch.tensor(
+        #     [
+        #         element_stride * elements.index(int(self.atoms[iatom, 3]))
+        #         for iatom in range(self.atoms.shape[0])
+        #     ],
+        #     dtype=torch.long,
+        #     device=device,
+        # )
         ielement = torch.tensor(
-            [
-                element_stride * elements.index(int(self.atoms[iatom, 3]))
-                for iatom in range(self.atoms.shape[0])
-            ],
-            dtype=torch.long,
-            device=device,
+            element_stride * ielement_np, dtype=torch.long, device=device
         )
 
         if displacements:
@@ -1001,12 +1083,32 @@ class structure:
             P /= sincy
             P /= sincx
 
+        # Copy P tensor to P_abs - has position info but will use different scattering factors to store magnetic structure
+        P_mag = P.clone().detach()
+
         # Option to precalculate scattering factors and pass to program which
         # saves computation for
+        # if fe is None:
+        #     fe_ = calculate_scattering_factors(psize, gsize, elements_ionmu)
+        # else:
+        #     fe_ = fe
         if fe is None:
-            fe_ = calculate_scattering_factors(psize, gsize, elements)
+            if (self.ionicity): # SF Hack to include ionicity
+                # ZDZlist = list(set(zip(np.asarray(self.atoms[:, 3], dtype=_int),np.asarray(self.atoms[:, 6], dtype=_int))))
+                fe_ = calculate_scattering_factors_RRG(psize, gsize, elements_ionmu)
+            else:
+                fe_ = calculate_scattering_factors(psize, gsize, elements_ionmu)
         else:
             fe_ = fe
+
+        if self.magnetic:
+            # Get a list of unique magnetic atomic elements
+            magnetic_magnitude = np.linalg.norm(elements_ionmu[:,2:4], axis = 1)
+            elements_dwfionmu_magonly = elements_ionmu[magnetic_magnitude>0,:]
+            atomic_number_list = np.unique(elements_dwfionmu_magonly[:,0],axis=0)
+
+            Ak_x_list,Ak_y_list = get_precalc_magpot_As(psize, gsize, atomic_number_list, 
+                   vec_mag_r = None, dtype = np.csingle)
 
         # Convolve with electron scattering factors using Fourier convolution theorem
         P *= (
@@ -1015,19 +1117,62 @@ class structure:
             .to(device)
         )
 
+        if self.magnetic:
+            fe_mag_ = fe_*0j # Initialise magnetic to zero (complex)
+
+            dkx = 1/gsize[1]
+            kxmax = dkx*psize[1]/2
+            dky = 1/gsize[0]
+            kymax = dky*psize[0]/2
+            kx = np.linspace(-kxmax, kxmax, num=psize[1], endpoint=False)
+            ky = np.linspace(-kymax, kymax, num=psize[0], endpoint=False)
+            k2d_x, k2d_y = np.meshgrid(kx,ky)
+
+            gsq = np.square(k2d_x) + np.square(k2d_y)
+            gsq = np.fft.ifftshift(gsq)
+
+            for i,entry in enumerate(elements_ionmu):
+                if (magnetic_magnitude[i]>0):
+                    locn = np.where(atomic_number_list==entry[0])[0][0] # By construction unique, so anticipate only single element in return tuple
+                    magnetic_vec_x = entry[3] # Note: x component second
+                    magnetic_vec_y = entry[2] # Note: x component first
+                    Ak_z = magnetic_vec_x*Ak_y_list[locn] - magnetic_vec_y*Ak_x_list[locn]
+                    Ak_z *= np.exp(-2 * np.pi**2 *gsq*elements_ionmu[i,1])
+                    fe_mag_[i] = Ak_z[None,:,:]
+
+            # Electron charge in Coulomb
+            qe = 1.60217662e-19
+            # Reduce Planck's constant in C/(J.s)
+            hbar = 1.054571817e-34
+            # Put projected vector potential on scale such that can be added to electric components, 
+            # multiplied by interaction constant and then used in transmission function exponential
+            # (Note minus sign for electrons included here, so that potentials later simply add)
+            fe_mag_ = -fe_mag_*(qe/hbar)*1e-20 / interaction_constant(eV)
+
+            P_mag *= (
+                torch.from_numpy(fe_mag_[..., :pp])
+                .view(nelements, 1, pixels_[0], pp)
+                .to(device)
+            )
+
+
         norm = np.prod(pixels_) / np.prod(self.unitcell[:2]) / np.prod(tiling)
 
         # Add different elements atoms together
         P = norm * torch.sum(P, dim=0)
+        P_mag = norm * torch.sum(P_mag, dim=0)
 
         # Apply bandwidth limit to remove high frequency numerical artefacts
         if bandwidthlimit is not None:
             P = bandwidth_limit_array_torch(P, limit=1, soft=bandwidthlimit, rfft=True)
+            P_mag = bandwidth_limit_array_torch(
+                P_mag, limit=1, soft=bandwidthlimit, rfft=True
+            )
 
         # Only return real part, shape of array needs to be given for
         # correct array shape to be return in the case of an odd numbered
         # array size
-        return torch.fft.irfft2(P, s=pixels_)
+        return torch.fft.irfft2(P, s=pixels_), torch.fft.irfft2(P_mag, s=pixels_)
         # return np.fft.irfft2(P.cpu().numpy(),s=pixels_)
 
     def make_potential_absorptive(
@@ -1112,17 +1257,12 @@ class structure:
 
         # Get a list of unique atomic elements
         # elements = list(set(np.asarray(self.atoms[:, 3], dtype=_int)))
-        # Note: now unique is defined by having same atomic number AND DWF
-        elements_dwf, ielement_np = np.unique(
-            np.stack(
-                (np.asarray(self.atoms[:, 3]), np.asarray(self.atoms[:, 5])), axis=-1
-            ),
-            axis=0,
-            return_inverse=True,
-        )
+        # Note: now unique is defined by having same atomic number, DWF, ionicity and magnetic moment
+        elements_dwfionmu, ielement_np = np.unique(self.atoms[:, [3,5,6,7,8,9]],axis=0,
+            return_inverse=True)
 
         # Get number of unique atomic elements
-        nelements = len(elements_dwf)
+        nelements = len(elements_dwfionmu)
         nsubslices = len(sblce)
         # Build list of equivalent sites if Fractional occupancy is to be
         # taken into account
@@ -1212,9 +1352,6 @@ class structure:
         # ax[1].imshow(np.imag(P[0,0].cpu()))
         # plt.show(block=True)
 
-        # Copy P tensor to P_abs - has position info but will use different scattering factors to store (real) absorptive potential
-        P_abs = P.clone().detach()
-
         # pp is number of pixels in x
         pp = pixels_[1] // 2 + 1
 
@@ -1239,11 +1376,15 @@ class structure:
             P /= sincy
             P /= sincx
 
+        # Copy P tensor to P_abs - has position info but will use different scattering factors to store (real) absorptive potential
+        P_abs = P.clone().detach()
+        P_mag = P.clone().detach()
+
         # Option to precalculate scattering factors (including DWFs) and pass to program which
         # saves computation for
         if fe_DWF is None:
             fe_DWF_ = calculate_scattering_factors_dwf(
-                psize, gsize, elements_dwf, showProgress=showProgress
+                psize, gsize, elements_dwfionmu, showProgress=showProgress
             )
         else:
             fe_DWF_ = fe_DWF
@@ -1252,10 +1393,20 @@ class structure:
         # saves computation for
         if fe_TDS is None:
             fe_TDS_ = calculate_scattering_factors_dwf(
-                psize, gsize, elements_dwf, TDS=True, eV=eV, showProgress=showProgress
+                psize, gsize, elements_dwfionmu, TDS=True, eV=eV, showProgress=showProgress
             )
         else:
             fe_TDS_ = fe_TDS
+
+
+        if self.magnetic:
+            # Get a list of unique magnetic atomic elements
+            magnetic_magnitude = np.linalg.norm(elements_dwfionmu[:,3:5], axis = 1)
+            elements_dwfionmu_magonly = elements_dwfionmu[magnetic_magnitude>0,:]
+            atomic_number_list = np.unique(elements_dwfionmu_magonly[:,0],axis=0)
+
+            Ak_x_list,Ak_y_list = get_precalc_magpot_As(psize, gsize, atomic_number_list, 
+                   vec_mag_r = None, dtype = np.csingle)
 
         # Convolve with electron scattering factors using Fourier convolution theorem
         P *= (
@@ -1268,12 +1419,50 @@ class structure:
             .view(nelements, 1, pixels_[0], pp)
             .to(device)
         )
+        if self.magnetic:
+            fe_mag_ = fe_TDS_*0j # Initialise magnetic to zero (complex)
+
+            dkx = 1/gsize[1]
+            kxmax = dkx*psize[1]/2
+            dky = 1/gsize[0]
+            kymax = dky*psize[0]/2
+            kx = np.linspace(-kxmax, kxmax, num=psize[1], endpoint=False)
+            ky = np.linspace(-kymax, kymax, num=psize[0], endpoint=False)
+            k2d_x, k2d_y = np.meshgrid(kx,ky)
+
+            gsq = np.square(k2d_x) + np.square(k2d_y)
+            gsq = np.fft.ifftshift(gsq)
+
+            for i,entry in enumerate(elements_dwfionmu):
+                if (magnetic_magnitude[i]>0):
+                    locn = np.where(atomic_number_list==entry[0])[0][0] # By construction unique, so anticipate only single element in return tuple
+                    magnetic_vec_x = entry[4] # Note: x component second
+                    magnetic_vec_y = entry[3] # Note: x component first
+                    Ak_z = magnetic_vec_x*Ak_y_list[locn] - magnetic_vec_y*Ak_x_list[locn]
+                    Ak_z *= np.exp(-2 * np.pi**2 *gsq*elements_dwfionmu[i,1])
+                    fe_mag_[i] = Ak_z[None,:,:]
+
+            # Electron charge in Coulomb
+            qe = 1.60217662e-19
+            # Reduce Planck's constant in C/(J.s)
+            hbar = 1.054571817e-34
+            # Put projected vector potential on scale such that can be added to electric components, 
+            # multiplied by interaction constant and then used in transmission function exponential
+            # (Note minus sign for electrons included here, so that potentials later simply add)
+            fe_mag_ = -fe_mag_*(qe/hbar)*1e-20 / interaction_constant(eV)
+
+            P_mag *= (
+                torch.from_numpy(fe_mag_[..., :pp])
+                .view(nelements, 1, pixels_[0], pp)
+                .to(device)
+            )
 
         norm = np.prod(pixels_) / np.prod(self.unitcell[:2]) / np.prod(tiling)
 
         # Add different elements atoms together
         P = norm * torch.sum(P, dim=0)
         P_abs = norm * torch.sum(P_abs, dim=0)
+        P_mag = norm * torch.sum(P_mag, dim=0)
 
         # Apply bandwidth limit to remove high frequency numerical artefacts
         if bandwidthlimit is not None:
@@ -1281,11 +1470,14 @@ class structure:
             P_abs = bandwidth_limit_array_torch(
                 P_abs, limit=1, soft=bandwidthlimit, rfft=True
             )
+            P_mag = bandwidth_limit_array_torch(
+                P_mag, limit=1, soft=bandwidthlimit, rfft=True
+            )
 
         # Only return real part, shape of array needs to be given for
         # correct array shape to be return in the case of an odd numbered
         # array size
-        return torch.fft.irfft2(P, s=pixels_), torch.fft.irfft2(P_abs, s=pixels_)
+        return torch.fft.irfft2(P, s=pixels_), torch.fft.irfft2(P_abs, s=pixels_), torch.fft.irfft2(P_mag, s=pixels_)
         # return np.fft.irfft2(P.cpu().numpy(),s=pixels_)
 
     def make_effective_scattering_potential(
@@ -1341,7 +1533,7 @@ class structure:
         Returns
         -------
             Veff: (nelements,nsubslices,Y,X) complex torch.tensor
-                Effective scattering potential (\mu's) for EELS and/or EDX
+                Effective scattering potential (mu's) for EELS and/or EDX
         """
         # Get equivalent precison real datatype
         realdtype = complex_to_real_dtype_torch(dtype)
@@ -1605,8 +1797,9 @@ class structure:
             calculate_scattering_factors
         """
         # Make the specimen electrostatic potential
-        T = self.make_potential(
+        T, Tmag = self.make_potential(
             pixels,
+            eV,
             subslices,
             tiling,
             fe=fe,
@@ -1618,7 +1811,7 @@ class structure:
         )
         # Now take the complex exponential of the electrostatic potential
         # scaled by the electron interaction constant
-        T = torch.fft.fftn(torch.exp(1j * interaction_constant(eV) * T), dim=[-2, -1])
+        T = torch.fft.fftn(torch.exp(1j * interaction_constant(eV) * (T + Tmag)), dim=[-2, -1])
 
         # Band-width limit the transmission function, see Earl Kirkland's book
         # for an discussion of why this is necessary
@@ -1670,7 +1863,7 @@ class structure:
             calculate_scattering_factors
         """
         # Make the specimen electrostatic potential
-        Tel, Tabs = self.make_potential_absorptive(
+        Tel, Tabs, Tmag = self.make_potential_absorptive(
             pixels,
             eV,
             subslices,
@@ -1686,7 +1879,7 @@ class structure:
         # scaled by the electron interaction constant
         # Note that an absorptive component is included
         T = torch.fft.fftn(
-            torch.exp(1j * interaction_constant(eV) * (Tel + 1j * Tabs)), dim=[-2, -1]
+            torch.exp(1j * interaction_constant(eV) * (Tel + Tmag + 1j * Tabs)), dim=[-2, -1]
         )
 
         # Band-width limit the transmission function, see Earl Kirkland's book
@@ -2402,9 +2595,8 @@ def calculate_scattering_factors_dwf(
     # Loop over unique elements
     for ielement, element in enumerate(elements_dwf):
         if TDS:
-            fe[ielement, :, :] = electron_tds_wk_scattering_factor(
-                int(element[0]), gsq, element[1], eV, showProgress
-            )
+            # fe[ielement, :, :] = electron_tds_wk_scattering_factor(int(element[0]), gsq, element[1], eV, showProgress)
+            fe[ielement, :, :] = electron_tds_tcb_scattering_factor(int(element[0]),gsq,element[1],eV)
             # fe[ielement, :, :] = electron_tds_scattering_factor(int(element[0]),gsq,element[1],eV)
         else:
             fe[ielement, :, :] = electron_scattering_factor(
@@ -2412,6 +2604,45 @@ def calculate_scattering_factors_dwf(
             ) * np.exp(-2 * np.pi**2 * gsq * element[1])
 
     return fe
+
+
+def electron_tds_tcb_scattering_factor(Z, gsq, ums, eV):
+    """
+    Calculate the electron TDS scattering factor for atom with atomic number Z and mean 
+    square vibrational amplitude ums using Thomas, Cleverly & Beanland parameterisation
+    See: https://github.com/WarwickMicroscopy/fprime (CC0-1.0 license)
+
+    Parameters
+    ----------
+    Z : int
+        Atomic number of atom of interest.
+    gsq : float or array_like
+        Reciprocal space value(s) in Angstrom squared at which to evaluate the
+        electron scattering factor.
+    ums : mean square vibrational amplitude (Å^2 units)
+    eV : float
+        Probe accelerating voltage in electron-volts
+    """
+    from .py_multislice import tqdm_handler
+    #Thesis: Since f_TDS(g) is rotationally symmetric, it's faster to calculate in 1D 
+    #        and interpolate to 2D than it is to calculate in 2D
+
+    showProgress = True
+
+    # Planck's constant in kg Angstrom/s
+    h = 6.62607004e-24
+    # Electron rest mass in kg
+    me = 9.10938356e-31
+    # Electron charge in Coulomb
+    qe = 1.60217662e-19
+
+    svals = np.sqrt(gsq/4.)
+    B = 8*np.pi**2 * ums
+
+    fe_TDS = interpfprime(svals, B, Z, eV)*np.exp(-2 * np.pi**2 *gsq*ums)
+    fe_TDS *= h ** 2 / (2 * np.pi * me * qe) # Converts f'_g to V'_g
+
+    return fe_TDS
 
 
 def electron_tds_wk_scattering_factor(Z, gsq, ums, eV, showProgress=True):
@@ -2846,7 +3077,7 @@ def calculate_EELS_EDX_scattering_factors(
     #    cell thickness in the cross-section evaluation.
     # 2. Fractional occupancy is included in defining the delta-function-like site array
     #    that will be convolved with this in make_effective_scattering_potential()
-    # 3. The 2\pi K factor makes the results \mu's as defined by the Allen group
+    # 3. The 2\pi K factor makes the results mu's as defined by the Allen group
     feff = (
         interpolate.splev(svals, tck, der=0)
         * np.exp(-2 * np.pi**2 * gsq * ums)
@@ -2854,3 +3085,268 @@ def calculate_EELS_EDX_scattering_factors(
     )
 
     return feff
+
+def precalc_magpot(k2d_x, k2d_y, vec_mag_r, vec_a, vec_b, 
+                       dtype = np.csingle, atom_name = None):
+    def ni_mag(i):
+        return (i/2)+3
+
+    vec_k_x = k2d_x.ravel()
+    vec_k_y = k2d_y.ravel()
+    vec_k = (vec_k_x**2 + vec_k_y**2)**0.5
+    
+    try:
+        kk, rr = np.meshgrid(vec_k, vec_mag_r)
+        part_II = rr * (2 * np.pi * kk * rr * 
+                        np.cos(2 * np.pi * kk * rr) - np.sin(2 * np.pi * kk * rr))
+        sum_over_r_val = np.zeros(len(vec_k), dtype=dtype)
+        A_k_x          = np.zeros(len(vec_k), dtype=dtype)
+        A_k_y          = np.zeros(len(vec_k), dtype=dtype)
+        for sumcnt in range(5):
+            vec_mag_r_power_inv = vec_a[sumcnt] / (vec_mag_r**ni_mag(sumcnt) + vec_b[sumcnt])
+            vec_mag_r_power_inv = np.tile(np.expand_dims(vec_mag_r_power_inv, -1), (1, len(vec_k)))
+            integral_ =  part_II * vec_mag_r_power_inv  
+            sum_over_r_val += integral_.sum(0)
+        A_k_x[vec_k!=0] = 1j/np.pi * vec_k_x[vec_k!=0] / vec_k[vec_k!=0]**3 * sum_over_r_val[vec_k!=0]
+        A_k_y[vec_k!=0] = 1j/np.pi * vec_k_y[vec_k!=0] / vec_k[vec_k!=0]**3 * sum_over_r_val[vec_k!=0]
+    except MemoryError:
+        A_k_x = np.zeros(len(vec_k),dtype=dtype)
+        A_k_y = np.zeros(len(vec_k),dtype=dtype)
+        cnt = 0
+        for k_x_val, k_y_val, k_val in zip(vec_k_x, vec_k_y, vec_k):
+            if k_val > 0:
+                sum_over_k_val = np.zeros(len(vec_mag_r), dtype=dtype)
+                for sumcnt in range(5):
+                    integral_ = vec_mag_r / (
+                        vec_mag_r ** ni_mag(sumcnt) + vec_b[sumcnt]) * (
+                            2 * np.pi * k_val * vec_mag_r * np.cos(
+                                2 * np.pi * k_val * vec_mag_r)
+                            - np.sin(2 * np.pi * k_val * vec_mag_r))
+                    sum_over_k_val += vec_a[sumcnt] *integral_
+                A_k_x[cnt] = 1j/np.pi * k_x_val / k_val**3 * sum_over_k_val.sum()
+                A_k_y[cnt] = 1j/np.pi * k_y_val / k_val**3 * sum_over_k_val.sum()
+            cnt += 1
+
+    dz = vec_mag_r[1] - vec_mag_r[0]
+    A_k_x = A_k_x.reshape(k2d_x.shape[0], k2d_y.shape[1]) * dz
+    A_k_y = A_k_y.reshape(k2d_x.shape[0], k2d_y.shape[1]) * dz
+    
+    return A_k_x, A_k_y
+
+# def get_precalc_magpot(gsize, psize, atomic_number_list, magnetic_info_list, 
+#                    vec_mag_r = None, dtype = np.csingle,
+#                    device = device, kwargs_dev = {}):
+
+#     logger = kwargs_dev['magpot_logger']
+#     vec_mag_r = np.arange(0.002, 10, 0.002) #in Angstrom 
+
+#     Nx = psize[0]
+#     Ny = psize[1]
+#     dkx = 1/gsize[0]
+#     kxmax = dkx*Nx/2
+#     dky = 1/gsize[1]
+#     kymax = dky*Ny/2
+    
+#     kx = np.linspace(-kxmax, kxmax, num=Nx, endpoint=False)
+#     ky = np.linspace(-kymax, kymax, num=Ny, endpoint=False)
+    
+#     k2d_y, k2d_x = np.meshgrid(ky,kx) # DANGER, DANGER: this perverse direction choice is needed to match
+#     # how py_multislice handles structure directions, which puts the 'x' of the xyz file down the page and
+#     # the 'y' towards the right...
+#     Ak_z = []
+#     for atomic_number, magnetic_info in zip(atomic_number_list, magnetic_info_list):
+#         LyonRusz_params = np.array(
+#             LyonRusz_magnetics_dict[atomic_symbol[int(atomic_number)]])
+#         vec_a = LyonRusz_params[::2]
+#         vec_b = LyonRusz_params[1::2]
+        
+#         vec_a = vec_a.astype(dtype)
+#         vec_b = vec_b.astype(dtype)
+#         vec_mag_r = vec_mag_r.astype(dtype)
+#         prefix = str(atomic_symbol[int(atomic_number)])
+#         A_k_x = logger.load(f'A_k_x_{prefix}.npy')
+#         A_k_y = logger.load(f'A_k_y_{prefix}.npy')
+#         if (A_k_x is None) | (A_k_y is None):
+#             A_k_x, A_k_y = precalc_magpot(
+#                 k2d_x, k2d_y, vec_mag_r, vec_a, vec_b, 
+#                 atom_name = atomic_symbol[int(atomic_number)])
+#             logger.save(f'A_k_x_{prefix}.npy', A_k_x)
+#             logger.save(f'A_k_y_{prefix}.npy', A_k_y)
+        
+#         A_k_x = torch.from_numpy(A_k_x).to(device)
+#         A_k_y = torch.from_numpy(A_k_y).to(device)
+        
+#         magnetic_vec_x = magnetic_info[0]
+#         magnetic_vec_y = magnetic_info[1]
+        
+#         Ak_z_atom = magnetic_vec_x*A_k_y - magnetic_vec_y*A_k_x
+#         Ak_z_atom = torch.fft.ifftshift(Ak_z_atom)
+#         Ak_z.append(Ak_z_atom)
+    
+#     # Ar_z = np.real(torch.fft.fftshift(torch.fft.ifft2(torch.fft.ifftshift(Ak_z_atom))))*Nx*Ny*dkx*dky
+    
+#     return torch.stack(Ak_z)
+
+def get_precalc_magpot_As(psize, gsize, atomic_number_list,
+                   vec_mag_r = None, dtype = np.csingle): 
+
+    print('Calculating magnetic potential. This is slow. May take a few minutes.')
+
+    # logger = kwargs_dev['magpot_logger']
+    vec_mag_r = np.arange(0.002, 10, 0.002) #in Angstrom 
+
+    Ny = psize[0] # WARNING: has been amended so y-down, x-right
+    Nx = psize[1]
+    dky = 1/gsize[0]
+    kymax = dky*Ny/2
+    dkx = 1/gsize[1]
+    kxmax = dkx*Nx/2
+    
+    kx = np.linspace(-kxmax, kxmax, num=Nx, endpoint=False)
+    ky = np.linspace(-kymax, kymax, num=Ny, endpoint=False)
+    
+    k2d_x, k2d_y = np.meshgrid(kx,ky)
+    Ak_x_list = []
+    Ak_y_list = []
+    for atomic_number in atomic_number_list:
+        LyonRusz_params = np.array(
+            LyonRusz_magnetics_dict[atomic_symbol[int(atomic_number)]])
+        vec_a = LyonRusz_params[::2]
+        vec_b = LyonRusz_params[1::2]
+        
+        vec_a = vec_a.astype(dtype)
+        vec_b = vec_b.astype(dtype)
+        vec_mag_r = vec_mag_r.astype(dtype)
+        prefix = str(atomic_symbol[int(atomic_number)])
+        # A_k_x = logger.load(f'A_k_x_{prefix}.npy') CURRENTLY FORCE CALCULATION EVERY TIME...
+        # A_k_y = logger.load(f'A_k_y_{prefix}.npy')
+        # if (A_k_x is None) | (A_k_y is None):
+        A_k_x, A_k_y = precalc_magpot(
+                k2d_x, k2d_y, vec_mag_r, vec_a, vec_b, 
+                atom_name = atomic_symbol[int(atomic_number)])
+            # logger.save(f'A_k_x_{prefix}.npy', A_k_x)
+            # logger.save(f'A_k_y_{prefix}.npy', A_k_y)
+        
+        # A_k_x = torch.from_numpy(A_k_x).to(device)
+        # A_k_y = torch.from_numpy(A_k_y).to(device)
+
+        A_k_x = np.fft.ifftshift(A_k_x)
+        Ak_x_list.append(A_k_x)
+        A_k_y = np.fft.ifftshift(A_k_y)
+        Ak_y_list.append(A_k_y)
+    
+    # Ar_z = np.real(torch.fft.fftshift(torch.fft.ifft2(torch.fft.ifftshift(Ak_z_atom))))*Nx*Ny*dkx*dky
+    
+    return np.stack(Ak_x_list),np.stack(Ak_y_list)
+
+
+def calculate_scattering_factors_RRG(gridshape, gridsize, elements_ion):
+
+    # Read Rez, Rez & Grant (Acta Cryst. A50 (1994) 481) X-ray scattering factors
+    f = open('RRGXrayfac.json')
+    RRGfxDict = json.load(f)
+    f.close()
+
+    # Initialise scattering vector magnitudes for Rez, Rez, Grant X-ray scattering factors
+    svals_RRG = np.array([0.00,0.05,0.10,0.15,0.20,0.25,0.30,0.35,0.40,0.45,0.50,0.60,0.70,0.80,0.90,1.00,1.20,1.40,1.60,1.80,2.00,2.50,3.00,3.50,4.00,5.00,6.00])
+
+    # Define constant that appears in Mott formula
+    c1 = 0.023933754 # = \pi m e^2 / (8 \pi \epsilon_0 h^2) = 1 / (8 \pi^2 a_0)
+
+    # Set up scattering vector magnitude array
+    g = q_space_array(gridshape, gridsize)
+    gsq = np.square(g[0]) + np.square(g[1])
+    svals = np.sqrt(gsq/4.)
+
+    # Vectorise Mott formula function so it can be applied to scattering vector magnitude array
+    vRRGfe_interpolate = np.vectorize(RRGfe_interpolate,excluded=['fx_RRG','Z','alphasq','tck'])
+
+    fe_RRG = np.zeros((len(elements_ion),*gridshape))
+
+    for i,(Z,DelZ) in enumerate(elements_ion):
+        # Pick out X-ray scattering factor data for current atom/ion
+        fx_RRG = np.asarray(RRGfxDict[atomic_symbol[int(Z)]][str(int(DelZ))]).astype(float)
+        tck = interpolate.splrep(svals_RRG,fx_RRG[:-1], s=0) # Set up interpolations
+        # Evaluate alpha^2 as per large scattering angle extrapolation in PRDW Eq. (16)
+        fe36 = c1*(Z-fx_RRG[-2])/36.
+        alphasq = c1*Z / fe36 - 36.0
+        # Calculate electron scattering factors
+        fe_RRG_temp = vRRGfe_interpolate(s=svals,fx_RRG=fx_RRG,Z=Z,alphasq=alphasq,tck=tck)
+        fe_RRG[i,:,:] = fe_RRG_temp
+
+    # Planck's constant in kg Angstrom/s
+    h = 6.62607004e-24
+    # Electron rest mass in kg
+    me = 9.10938356e-31
+    # Electron charge in Coulomb
+    qe = 1.60217662e-19
+
+    fe_to_VA_conversion_factor = h ** 2 / (2 * np.pi * me * qe)
+
+    fe_RRG = fe_RRG * fe_to_VA_conversion_factor
+
+    return fe_RRG
+
+
+def RRGfe_interpolate(s,fx_RRG,Z,alphasq,tck):
+    # Define constant that appears in Mott formula
+    c1 = 0.023933754 # = \pi m e^2 / (8 \pi \epsilon_0 h^2) = 1 / (8 \pi^2 a_0)
+    tol = 1.e-5
+
+    if (s>=tol and s<=6): # Interpolate X-ray factor, then invoke Mott formula
+        return c1 * (float(Z)-interpolate.splev(s, tck, der=0))/(s*s)
+    elif (s>6):
+        return c1 * Z / (s*s + alphasq)
+    else: # s=0 is special
+        return fx_RRG[-1] # s=0 value for fe included as last element in array for fx
+
+
+def calculate_scattering_factors_RRG_dwf(
+        gridshape,
+        gridsize,
+        elements_ion_dwf):
+
+    # Read Rez, Rez & Grant (Acta Cryst. A50 (1994) 481) X-ray scattering factors
+    f = open('RRGXrayfac.json')
+    RRGfxDict = json.load(f)
+    f.close()
+
+    # Initialise scattering vector magnitudes for Rez, Rez, Grant X-ray scattering factors
+    svals_RRG = np.array([0.00,0.05,0.10,0.15,0.20,0.25,0.30,0.35,0.40,0.45,0.50,0.60,0.70,0.80,0.90,1.00,1.20,1.40,1.60,1.80,2.00,2.50,3.00,3.50,4.00,5.00,6.00])
+
+    # Define constant that appears in Mott formula
+    c1 = 0.023933754 # = \pi m e^2 / (8 \pi \epsilon_0 h^2) = 1 / (8 \pi^2 a_0)
+
+    # Set up scattering vector magnitude array
+    g = q_space_array(gridshape, gridsize)
+    gsq = np.square(g[0]) + np.square(g[1])
+    svals = np.sqrt(gsq/4.)
+
+    # Vectorise Mott formula function so it can be applied to scattering vector magnitude array
+    vRRGfe_interpolate = np.vectorize(RRGfe_interpolate,excluded=['fx_RRG','Z','alphasq','tck'])
+
+    fe_RRG = np.zeros((len(elements_ion_dwf),*gridshape))
+
+    for i,(Z,DelZ,dwf) in enumerate(elements_ion_dwf):
+        # Pick out X-ray scattering factor data for current atom/ion
+        fx_RRG = np.asarray(RRGfxDict[atomic_symbol[int(Z)]][str(int(DelZ))]).astype(float)
+        tck = interpolate.splrep(svals_RRG,fx_RRG[:-1], s=0) # Set up interpolations
+        # Evaluate alpha^2 as per large scattering angle extrapolation in PRDW Eq. (16)
+        fe36 = c1*(Z-fx_RRG[-2])/36.
+        alphasq = c1*Z / fe36 - 36.0
+        # Calculate electron scattering factors
+        fe_RRG_temp = vRRGfe_interpolate(s=svals,fx_RRG=fx_RRG,Z=Z,alphasq=alphasq,tck=tck)
+        fe_RRG[i,:,:] = fe_RRG_temp*np.exp(-2 * np.pi**2 * gsq * dwf)
+
+    # Planck's constant in kg Angstrom/s
+    h = 6.62607004e-24
+    # Electron rest mass in kg
+    me = 9.10938356e-31
+    # Electron charge in Coulomb
+    qe = 1.60217662e-19
+
+    fe_to_VA_conversion_factor = h ** 2 / (2 * np.pi * me * qe)
+
+    fe_RRG = fe_RRG * fe_to_VA_conversion_factor
+
+    return fe_RRG

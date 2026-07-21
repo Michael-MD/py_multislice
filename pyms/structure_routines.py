@@ -369,7 +369,7 @@ class structure:
         self.ionicity = np.any(np.abs(self.atoms[:, 6]) > 0.5)
 
         # Check if there is any magnetic moments requested for atoms in the sample
-        self.magnetic = np.any(np.abs(self.atoms[:, 7:9]) > 0.5)
+        self.magnetic = np.any(np.abs(self.atoms[:, 7:9]) > 0.01)
 
     @classmethod
     def from_materials_project_api(cls, MPid, MPIkey):
@@ -1085,6 +1085,8 @@ class structure:
 
         # Copy P tensor to P_abs - has position info but will use different scattering factors to store magnetic structure
         P_mag = P.clone().detach()
+        if not self.magnetic:
+            P_mag *= 0.0
 
         # Option to precalculate scattering factors and pass to program which
         # saves computation for
@@ -1379,6 +1381,8 @@ class structure:
         # Copy P tensor to P_abs - has position info but will use different scattering factors to store (real) absorptive potential
         P_abs = P.clone().detach()
         P_mag = P.clone().detach()
+        if not self.magnetic:
+            P_mag *= 0.0
 
         # Option to precalculate scattering factors (including DWFs) and pass to program which
         # saves computation for

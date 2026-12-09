@@ -57,6 +57,9 @@ Documentation can be found [here](https://hamishgbrown.github.io/py_multislice/p
 To calculate transition potentials from the bundled orbital tables, see the
 [orbital-file transition tutorial](Demos/Orbital_files.ipynb).
 
+To insert a substitutional dopant at a chosen specimen depth, see the
+[single-dopant multislice tutorial](Demos/Single_dopant_multislice.ipynb).
+
 # Bug-fixes and contributions
 
 Message me, leave a bug report and fork the repo. All contributions are welcome.

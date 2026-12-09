@@ -34,7 +34,13 @@ Ionization based off [Flexible Atomic Code (FAC)](https://github.com/flexible-at
 
    All necessary dependencies should also be installed, if you have issues try installing in a fresh anaconda environment (step 2).
 
-4. If you would like to perform ionization based TEM simulations, download and install the flexible atomic code (FAC), including the python interface (pfac), from [here](https://github.com/flexible-atomic-code/fac). I've only successfully got this working on Linux, your mileage may vary on Windows operating systems. 
+4. For ionization based TEM simulations, the included `orb files` tables can supply
+   bound wavefunctions and radial potentials without a PFAC installation. See the
+   [orbital-file transition tutorial](Demos/Orbital_files.ipynb). Run from the
+   repository root so the existing loader can find the tables. The loader falls
+   back to FAC/PFAC for missing tables, or when `pref="pfac"` is requested.
+   To use that path, install the flexible atomic code (FAC), including the Python
+   interface (pfac), from [here](https://github.com/flexible-atomic-code/fac).
 
 5. As an added precaution, run the Test.py script to ensure everything is working as expected
 
@@ -47,6 +53,9 @@ Ionization based off [Flexible Atomic Code (FAC)](https://github.com/flexible-at
 # Documentation and demos
 
 Documentation can be found [here](https://hamishgbrown.github.io/py_multislice/pyms/), for demonstrations and walk throughs on common simulation types see the Jupyter Notebooks in the [Demos](Demos/) folder. The Notebook for STEM-EELS is still under construction.
+
+To calculate transition potentials from the bundled orbital tables, see the
+[orbital-file transition tutorial](Demos/Orbital_files.ipynb).
 
 # Bug-fixes and contributions
 

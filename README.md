@@ -63,6 +63,9 @@ To insert a substitutional dopant at a chosen specimen depth, see the
 For thermal diffuse scattering with an absorptive potential, see the
 [absorptive multislice tutorial](Demos/Absorptive_multislice.ipynb).
 
+For EELS and EDX maps from a STEM scan, see the
+[effective scattering potential tutorial](Demos/STEM_EELS_EDX.ipynb).
+
 # Bug-fixes and contributions
 
 Message me, leave a bug report and fork the repo. All contributions are welcome.

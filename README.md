@@ -66,6 +66,9 @@ For thermal diffuse scattering with an absorptive potential, see the
 For EELS and EDX maps from a STEM scan, see the
 [effective scattering potential tutorial](Demos/STEM_EELS_EDX.ipynb).
 
+To estimate dopant depth from a defocused EELS spectrum image, see the
+[Bayesian inference tutorial](Demos/Bayesian_dopant_depth.ipynb).
+
 # Bug-fixes and contributions
 
 Message me, leave a bug report and fork the repo. All contributions are welcome.

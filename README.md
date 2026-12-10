@@ -69,6 +69,9 @@ For EELS and EDX maps from a STEM scan, see the
 To estimate dopant depth from a defocused EELS spectrum image, see the
 [Bayesian inference tutorial](Demos/Bayesian_dopant_depth.ipynb).
 
+To locate a dopant disk using a Poisson score map, see the
+[EELS z-score tutorial](Demos/EELS_z_score.ipynb).
+
 # Bug-fixes and contributions
 
 Message me, leave a bug report and fork the repo. All contributions are welcome.

@@ -60,6 +60,9 @@ To calculate transition potentials from the bundled orbital tables, see the
 To insert a substitutional dopant at a chosen specimen depth, see the
 [single-dopant multislice tutorial](Demos/Single_dopant_multislice.ipynb).
 
+For thermal diffuse scattering with an absorptive potential, see the
+[absorptive multislice tutorial](Demos/Absorptive_multislice.ipynb).
+
 # Bug-fixes and contributions
 
 Message me, leave a bug report and fork the repo. All contributions are welcome.

@@ -200,6 +200,8 @@ def multislice(
     reverse=False,
     transpose=False,
     Veff=None,
+    *,
+    _efstem_reverse=False,
 ):
     """
     Multislice algorithm for scattering of an electron probe.
@@ -363,8 +365,11 @@ def multislice(
                 )
 
         T_ = shift(shift(T[it, subslice], tiling[0], 0), tiling[1], 1)
-        # Perform multislice iteration
-        if transpose or reverse:
+        # EFSTEM removes the last step of the transposed exit matrix using
+        # the inverse transmission followed by the conjugated propagator.
+        if _efstem_reverse and transpose and reverse:
+            psi = torch.fft.fftn(psi * (1 / T_), dim=d_) * torch.conj(P_)
+        elif transpose or reverse:
             # Reverse multislice complex conjugates the transmission and
             # propagation. Both reverse and transpose multislice reverse
             # the order of the transmission and conjugation operations
@@ -1526,6 +1531,8 @@ class scattering_matrix:
         batch_size=3,
         showProgress=True,
         transpose=False,
+        *,
+        _efstem_reverse=False,
     ):
         """
         Propagate a scattering matrix to slice nslice of the specimen.
@@ -1704,6 +1711,7 @@ class scattering_matrix:
                 transpose=self.transposed,
                 output_to_bandwidth_limit=False,
                 reverse=direction < 0,
+                _efstem_reverse=_efstem_reverse,
             )
 
             if self.GPU_streaming:

@@ -803,6 +803,319 @@ def transition_potential(
     return np.fft.ifft2(Hn0)
 
 
+def get_q_numbers_for_transition_coupled(ell, order=1):
+    qnumbers = []
+
+    minlprime = max(ell - order, 0)
+    maxlprime = ell + order + 1
+
+    for lprime in np.arange(minlprime, maxlprime):
+        for L in np.arange(np.abs(ell-lprime), np.abs(ell+lprime) + 1):
+            for M in np.arange(-L, L + 1):
+                qnumbers.append([lprime, L, M])
+
+    return qnumbers
+
+
+def get_transitions_coupled(Z, n, ell, epsilon, eV, gridshape, gridsize, order=1, contr=0.95, pref='orb'):
+    """
+    Calculate all ionization transition potentials for a particular target orbital.
+
+    Parameters
+    ----------
+    Z : int
+        Target atomic number
+    n : int
+        Target orbital principle quantum number
+    ell : int
+        Target orbital angular momentum quantum number
+    epsilon : Optional
+        Energy of continuum wavefunction, ie energy above ionization threshold
+    eV : float
+        Probe energy in electron volts
+    gridshape : (2,) array_like
+        Pixel size of the simulation grid
+    gridsize : (2,) array_like
+        The real space size of the simulation grid in Angstrom
+    order : int,optional
+        Largest change in orbital angular momentum quantum number, order = 1
+        gives all dipole terms, order = 2 gives all quadropole terms etc.
+    contr : float,optional
+        threshold for rejection of ionization transition potential, eg. if
+        contr == 0.95 an individual transition is rejected if it would
+        contribute less than 5 % to the total signal
+    """
+    # Get orbital configuration in bound state
+    orbital_configuration = full_orbital_filling(Z)
+
+    # Free configuration is the bound orbital with one less electron, find this
+    # orbital in the string and parse its current filling
+    target_orbital_string = str(n) + orbitals[ell]
+    current_filling = int(
+        re.search(target_orbital_string + "([0-9]+)", orbital_configuration).group(1)
+    )
+
+    # Subtract one electron to get the new filling
+    new_filling = current_filling - 1
+
+    # Update the orbital configuration string to create the new orbital filling
+    new_orbital_string = target_orbital_string + str(new_filling)
+    target_orbital_string = target_orbital_string + str(current_filling)
+    excited_configuration = orbital_configuration.replace(
+        target_orbital_string, new_orbital_string
+    )
+
+    bound_orbital = orbital(Z, orbital_configuration, n, ell, pref=pref)
+
+    qnumberset = get_q_numbers_for_transition_coupled(bound_orbital.ell, order)
+
+    # Now generate the bound_orbital object using pfac
+    transition_potentials = []
+
+    # Loop over all excited states of interest
+    for qnumbers in tqdm.tqdm(qnumberset, desc="Calculating transition potentials"):
+        lprime, L, M = qnumbers
+
+        # Generate orbital for excited state using pfac
+        excited_state = orbital(
+            bound_orbital.Z, excited_configuration, 0, lprime, epsilon, pref
+        )
+
+        # Calculate transition potential for this excited state
+        Hn0 = transition_potential_coupled(
+            bound_orbital, excited_state, gridshape, gridsize, L, M, eV
+        )
+
+        if Hn0 is None:
+            continue
+
+        transition_potentials.append(Hn0)
+
+    tot = np.sum(np.square(np.abs(transition_potentials)))
+
+    # Reject orbitals which fall below the user-supplied threshold
+    return np.stack(
+        transition_potentials
+        # [
+        #     Hn0
+        #     for Hn0 in transition_potentials
+        #     if np.sum(np.abs(Hn0) ** 2) / tot > 1 - contr
+        # ]
+    )
+
+
+def transition_potential_coupled(
+    orb1,
+    orb2,
+    gridshape,
+    gridsize,
+    L,
+    M,
+    # ml,
+    # mlprime,
+    eV,
+    bandwidth_limiting=2.0 / 3,
+    qspace=False,
+    orbital_filling_factor=True,
+):
+    """
+    Calculate an ionization transition potential.
+
+    Evaluate an inelastic transition potential for excitation of an electron
+    from orbital orb1 to orbital orb2 on grid with shape gridshape and real space
+    dimensions in Angstrom given by gridsize
+
+    Parameters
+    ----------
+    orb1 : class pyms.Ionization.orbital
+        The bound state orbital object
+    orb2 : class pyms.Ionization.orbital
+        The excited state orbital object
+    gridshape : (2,) array_like
+        Pixel size of the simulation grid
+    gridsize : (2,) array_like
+        The real space size of the simulation grid in Angstrom
+    ml : int
+        The angular angular momentum projection quantum number of the bound
+        state
+    mlprime : int
+        The angular angular momentum projection quantum number of the excited
+        state
+    eV : float
+        The energy of the probe electron
+    bandwidth_limiting : float, optional
+        The band-width limiting as a fraction of the grid of the excitation
+    qspace : bool, optional
+        If qspace = True return the ionization transition potential in reciprocal
+        space
+    orbital_filling_factor : bool, optional
+        If True (default) multiply by sqrt(2*(`orb1.l` + 1)) to account for the
+        number of electrons that sit in the ground state before ionization.
+    """
+    # Calculate energy loss
+    deltaE = orb1.energy - orb2.energy
+    # Calculate wave number in inverse Angstrom of incident and scattered
+    # electrons
+    k0 = wavev(eV)
+    kn = wavev(eV + deltaE)
+
+    # Minimum momentum transfer at this energy loss
+    qz = k0 - kn
+
+    # Get grid dimensions in reciprocal space in units of inverse Bohr radii
+    # (to match atomic wave function output from the Flexible Atomic Code)
+    qq = [gridshape[i] / gridsize[i] for i in range(2)]
+    deltaq = [1 / gridsize[i] for i in range(2)]
+    qgrid = [np.fft.fftfreq(gridshape[1]) * qq[0], np.fft.fftfreq(gridshape[0]) * qq[1]]
+
+    # Transverse momentum transfer
+    qt = np.sqrt(qgrid[0][:, np.newaxis] ** 2 + qgrid[1][np.newaxis, :] ** 2)
+    # Amplitude of momentum transfer at each gridpoint
+    qabs = np.sqrt(qt ** 2 + qz ** 2)
+    # Polar angle of momentum transfer
+    qtheta = np.pi - np.arctan(qt / qz)
+
+    # Azimuth angle of momentum transfer
+    qphi = np.arctan2(qgrid[1][np.newaxis, :], qgrid[0][:, np.newaxis])
+
+    # Maximum coordinate at which transition potential will be evaluated
+    if bandwidth_limiting is not None:
+        qmax = np.amax(qabs) * bandwidth_limiting
+    else:
+        qmax = np.amax(qabs)
+
+    # Initialize output array
+    Hn0 = np.zeros(gridshape, dtype=complex)
+
+    # Get spherical Bessel functions, spherical harmonics and Wigner 3j symbols
+    from scipy.special import spherical_jn, sph_harm
+    from sympy.physics.wigner import wigner_3j
+
+    # Get interpolation function from scipy
+    from scipy.interpolate import interp1d
+
+    # Get angular momentum quantum numbers for both states
+    ell = int(orb1.ell)
+    lprime = int(orb2.ell)
+
+    if np.abs(M) > L:
+        return None
+
+    def ovlap(q, lprimeprime):
+        """Overlap jn weighted integral of orbital wave functions."""
+        # Function currently written assuming at least one of the
+        # orbitals is bound
+        # Find maximum radial coordinate
+        rmax = 0
+        if orb1.n > 0:
+            rmax = orb1.r[orb1.ilast - 1]
+        if orb2.n > 0:
+            rmax = max(rmax, orb2.r[orb2.ilast - 1])
+
+        # The following ensures that q can be passed as a single value or
+        # as an array
+        is_arr = isinstance(q, np.ndarray)
+        if is_arr:
+            q_ = q
+        else:
+            q_ = np.asarray([q])
+
+        # Perform Hankel Transform
+        ht = HankelTransform(
+            nu=int(lprimeprime)+.5,
+            N=200,
+            h=0.0001,
+        )
+
+        def integrand(r):
+            f_r = np.empty(r.shape)
+            f_r[r >= rmax] = 0
+            rn = r[r < rmax]
+            f_r[r < rmax] = orb1(rn) * orb2(rn) / rn**1.5
+
+            return f_r
+
+        grid = 2 * np.pi * q_ * a0
+        jq = ht.transform(integrand, grid, ret_err=False) * np.sqrt(np.pi/2) / grid**0.5
+
+        # Expression no longer valid for k = 0 so we integrate numerically
+        zero_mask = grid == 0
+
+        if len(zero_mask):
+            overlap_kernel = (
+                    lambda x: orb1(x) * spherical_jn(lprimeprime, 0) * orb2(x)
+                )
+            jq_zero = integrate.quad(overlap_kernel, 0, rmax)[0]
+
+            jq[zero_mask] = jq_zero
+
+        offset = 0
+        if lprimeprime == 0:
+            overlap_kernel = (
+                        lambda x: orb1(x) * orb2(x)
+                    )
+            offset = integrate.quad(overlap_kernel, 0, rmax)[0]
+
+        # plt.plot(jq - offset)
+        # Bound wave function was in units of 1/sqrt(bohr-radii) and excited
+        # wave function was in units of 1/sqrt(bohr-radii Rydbergs) integration
+        # was performed in borh-radii units so result is 1/sqrt(Rydbergs)
+        return jq - offset
+
+    # Mesh to calculate overlap integrals on and then interpolate
+    # from
+    qmesh = np.arange(0, qmax * 1.05, min(deltaq))
+
+    # Only evaluate transition potential within the multislice
+    # bandwidth limit
+    qmask = qabs <= qmax
+
+
+    # ****************************************************************
+    prefactor1 = (
+            np.sqrt(4 * np.pi)
+            * ((1j) ** L)
+            * np.sqrt((2 * lprime + 1) * (2 * ell + 1))
+        )
+
+    prefactor2 = (
+                  pyms._float(wigner_3j(lprime, L, ell, 0, 0, 0))
+            )
+
+    jq = interp1d(qmesh, ovlap(qmesh, L))(qabs[qmask])
+
+    YLM = sph_harm(M, L, qphi[qmask], qtheta[qmask])
+
+    # Evaluate Eq (13) from Dwyer Ultramicroscopy 104 (2005) 141-151
+    Hn0[qmask] += prefactor1 * prefactor2 * jq * np.conjugate(YLM)
+
+    # ****************************************************************
+
+    # Need to multiply by area of k-space pixel (1/gridsize) and multiply by
+    # pixels to get correct units from inverse Fourier transform (since an
+    # inverse Fourier transform implicitly divides by gridshape)
+    Hn0 *= np.prod(gridshape) / np.prod(gridsize)
+
+    # Multiply by orbital filling
+    if orbital_filling_factor:
+        Hn0 *= np.sqrt(4 * ell + 2)
+
+    # Apply constants:
+    # sqrt(Rdyberg) to convert to 1/sqrt(eV) units
+    # 1 / (2 pi**2 a0 kn) as as per paper
+    # Relativistic mass correction to go from a0 to relativistically corrected a0*
+    # divide by q**2
+    Hn0 *= relativistic_mass_correction(eV) / (
+        2 * a0 * np.pi ** 2 * np.sqrt(Ry) * kn * qabs ** 2
+    )
+
+    # Return result of Eq. (10) from Dwyer Ultramicroscopy 104 (2005) 141-151
+    # in real space
+    if qspace:
+        return Hn0
+    return np.fft.ifft2(Hn0)
+
+
 def transition_potential_multislice(
     probes,
     nslices,
@@ -975,6 +1288,196 @@ def transition_potential_multislice(
                     output += amplitude(
                         torch.fft.ifftn(psi_n * image_CTF, dim=[-2, -1])
                     )
+
+        # Propagate probe one slice
+        if i < niterations - 1:
+            probes = multislice(
+                probes,
+                [i + 1],
+                propagators,
+                transmission_functions,
+                return_numpy=False,
+                output_to_bandwidth_limit=False,
+            )
+
+    if return_numpy:
+        return output.cpu().numpy()
+    return output
+
+
+def _transition_potential_multislice_full_grid(
+    probes,
+    nslices,
+    subslices,
+    propagators,
+    transmission_functions,
+    ionization_potentials,
+    ionization_sites,
+    tiling=[1, 1],
+    device_type=None,
+    seed=None,
+    return_numpy=True,
+    qspace_in=False,
+    qspace_out=True,
+    posn=None,
+    isolate_layer=None,
+    image_CTF=None,
+    threshold=1e-4,
+    showProgress=True,
+    tqposition=0,
+    Veff=None,
+):
+    """
+    Propagate ionized waves on the full diffraction grid for EFSTEM.
+
+    Parameters
+    ----------
+    probes : (nprobes,Y,X) complex array_like
+        Electron wave functions for a set of input probes
+    nslices : int, array_like
+        The number of slices (iterations) to perform multislice over
+    propagators : (nsubslice,Y,X) complex array_like
+        Fresnel free space operators required for the multislice algorithm.
+    transmission_functions : (nT,nslices,Y,X) array_like
+        Multislice transmission functions
+    ionization_potentials : (nstates,Y,X,2)
+        Multislice ionization transition potentials
+    ionization_sites : (ntargets,3)
+        Fractional coordinates of all target atoms for ionization in the cell.
+    tiling : (2,) array_like, optional
+        Tiling of the unit-cell for multislice
+    device_type : torch.device, optional
+        torch.device object which will determine which device (CPU or GPU) the
+        calculations will run on
+    seed : int
+        Seed for random number generator for generating transmission functions
+        and frozen phonon passes. Useful for testing purposes
+    return_numpy : bool, optional
+        Calculations are performed on pytorch tensors for speed, however numpy
+        arrays are more convenient for processing. This input allows the
+        user to control how the output is returned
+    qspace_in : bool, optional
+        If True the routine assumes that all probes are passed in reciprocal
+        space
+    qspace_out : optional
+        Does nothing, purely there to match the calling signature of the STEM
+        function.
+    posn : optional
+        Does nothing, purely there to match the calling signature of the STEM
+        function.
+    tqposition : int,optional
+        Used to correctly nest progress bars
+    """
+    tdisable, tqdm = tqdm_handler(showProgress)
+
+    device = get_device(device_type)
+    # Number of subslices
+    nsubslices = len(subslices)
+
+    # Get grid shape
+    gridshape = np.asarray(transmission_functions.size())[[-2,-1]]
+
+    # Total number of slices in multislice
+    niterations = nslices * nsubslices
+
+    # Ensure pytorch arrays
+    transmission_functions = ensure_torch_array(transmission_functions)
+
+    dtype = transmission_functions.dtype
+    ionization_potentials = ensure_torch_array(
+        ionization_potentials, dtype=dtype, device=device
+    )
+
+    if image_CTF is not None:
+        image_CTF = ensure_torch_array(image_CTF, dtype=dtype, device=device)
+    propagators = ensure_torch_array(propagators, dtype=dtype, device=device)
+    probes = ensure_torch_array(probes, dtype=dtype, device=device)
+
+    if len(probes.shape) < 4:
+        probes = probes.view((1, *probes.shape))
+
+    # If Fourier space probes are passed, inverse Fourier transform them
+    if qspace_in:
+        probes = torch.fft.ifft2(probes)
+
+    # Calculate thresholds below which an ionization will not be included in
+    # the simulation.
+    if threshold is not None:
+        trigger = np.zeros(ionization_potentials.shape[0])
+        for i, ionization_potential in enumerate(ionization_potentials):
+            trigger[i] = threshold * torch.sum(amplitude(ionization_potential))
+
+    # Ionization potentials must be in reciprocal space
+    ionization_potentials = torch.fft.fft2(ionization_potentials)
+
+    # Output array
+    from .utils.torch_utils import size_of_bandwidth_limited_array
+
+    nprobes = probes.size(0)
+    if image_CTF is None:
+        output = torch.zeros(nprobes, *gridshape, device=device, dtype=dtype)
+    else:
+        output = torch.zeros(image_CTF.shape[0], *gridshape, device=device, dtype=dtype)
+
+    # Loop over slices of specimens
+    for i in tqdm(
+        range(niterations), desc="Slice", disable=not showProgress, position=tqposition
+    ):
+
+        subslice = i % nsubslices
+
+        # Find inelastic transitions within this slice
+        zmin = 0 if subslice == 0 else subslices[subslice - 1]
+        atoms_in_slice = np.nonzero(
+            (ionization_sites[:, 2] % 1.0 >= zmin)
+            & (ionization_sites[:, 2] % 1.0 < subslices[subslice])
+        )
+
+
+        # Loop over inelastic transitions within the slice
+        for atom in atoms_in_slice[
+            0
+        ]:  # , desc="Atoms in slice", disable=not showProgress,position=tqposition+1):
+
+            for j, ionization_potential in enumerate(ionization_potentials):
+
+                # Calculate inelastically scattered wave for ionization transition
+                # potential shifted to position of slice
+                p_ = (
+                    torch.from_numpy(ionization_sites[atom, :2] * gridshape)
+                    .type(dtype)
+                    .to(device)
+                )
+
+                Hn0 = fourier_shift_torch(ionization_potential, p_, qspace_in=True)
+                psi_n = Hn0 * probes
+
+                # Only propagate this wave to the exit surface if it is deemed
+                # to contribute significantly (above a user-determined threshold)
+                # to the image. Pass threshold = None to disable this feature
+                if threshold is not None:
+                    if torch.sum(amplitude(psi_n)) < trigger[j]:
+                        continue
+
+                psi_exit =  multislice(
+                    psi_n,
+                    np.arange(i, niterations),
+                    propagators,
+                    transmission_functions,
+                    tiling=tiling,
+                    qspace_out=qspace_out,
+                    device_type=device_type,
+                    subslicing=True,
+                    return_numpy=False,
+                    output_to_bandwidth_limit=False,
+                )
+
+                # Perform imaging if requested, otherwise just accumulate diffraction
+                # pattern
+                if image_CTF is None:
+                    output += amplitude(psi_exit)
+                else:
+                    output += amplitude(torch.fft.ifft2(psi_exit * image_CTF))
 
         # Propagate probe one slice
         if i < niterations - 1:

@@ -72,6 +72,9 @@ To estimate dopant depth from a defocused EELS spectrum image, see the
 To locate a dopant disk using a Poisson score map, see the
 [EELS z-score tutorial](Demos/EELS_z_score.ipynb).
 
+To compare multislice and scattering-matrix energy-filtered diffraction patterns,
+see the [EFSTEM tutorial](Demos/EFSTEM.ipynb).
+
 # Bug-fixes and contributions
 
 Message me, leave a bug report and fork the repo. All contributions are welcome.

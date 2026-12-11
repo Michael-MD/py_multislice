@@ -13,6 +13,7 @@ import matplotlib.pyplot as plt
 import copy
 from re import split, match
 from os.path import splitext
+from warnings import warn as _warn
 from .atomic_scattering_params import (
     e_scattering_factors,
     atomic_symbol,
@@ -22,6 +23,7 @@ from .atomic_scattering_params import (
     EELS_EDX_2p_data,
 )
 from .Probe import wavev, relativistic_mass_correction
+from .fprime_WarwickMicroscopy import Bvalues as _warwick_b_values, interpfprime
 from .utils.numpy_utils import q_space_array, ensure_array
 from .utils.torch_utils import (
     sinc,
@@ -1212,9 +1214,6 @@ class structure:
         # ax[1].imshow(np.imag(P[0,0].cpu()))
         # plt.show(block=True)
 
-        # Copy P tensor to P_abs - has position info but will use different scattering factors to store (real) absorptive potential
-        P_abs = P.clone().detach()
-
         # pp is number of pixels in x
         pp = pixels_[1] // 2 + 1
 
@@ -1238,6 +1237,9 @@ class structure:
             # #Divide by sinc functions
             P /= sincy
             P /= sincx
+
+        # Use the same deconvolved atom positions for both scattering factors.
+        P_abs = P.clone().detach()
 
         # Option to precalculate scattering factors (including DWFs) and pass to program which
         # saves computation for
@@ -2359,8 +2361,9 @@ def calculate_scattering_factors_dwf(
     showProgress=True,
 ):
     """Calculate the electron scattering factors on a reciprocal space grid, include Debye-Waller factors.
-       If TDS=True, calculate inelastic (TDS) electron scattering factors using the parameterisation of
-       Weikenmeier and Kohl.
+       For TDS, use the Thomas, Cleverley and Beanland (Warwick) parameterisation.
+       For temperature factors outside the Warwick fit, use Weickenmeier and
+       Kohl where available.
 
     Parameters
     ----------
@@ -2402,16 +2405,49 @@ def calculate_scattering_factors_dwf(
     # Loop over unique elements
     for ielement, element in enumerate(elements_dwf):
         if TDS:
-            fe[ielement, :, :] = electron_tds_wk_scattering_factor(
-                int(element[0]), gsq, element[1], eV, showProgress
-            )
-            # fe[ielement, :, :] = electron_tds_scattering_factor(int(element[0]),gsq,element[1],eV)
+            Z, ums = int(element[0]), element[1]
+            B = 8 * np.pi**2 * ums
+            wk_available = 2 <= Z <= len(e_scattering_factors_WK) + 1
+            outside_warwick = 0 < B < _warwick_b_values[0] or B > _warwick_b_values[-1]
+            if wk_available and outside_warwick:
+                _warn(
+                    f"Warwick TDS is unavailable for Z={Z} and B={B:.4g} angstrom^2. "
+                    "Using Weickenmeier and Kohl for this atom type.",
+                    stacklevel=2,
+                )
+                fe[ielement, :, :] = electron_tds_wk_scattering_factor(
+                    Z, gsq, ums, eV, showProgress
+                )
+            else:
+                fe[ielement, :, :] = electron_tds_tcb_scattering_factor(Z, gsq, ums, eV)
         else:
             fe[ielement, :, :] = electron_scattering_factor(
                 int(element[0]), gsq
             ) * np.exp(-2 * np.pi**2 * gsq * element[1])
 
     return fe
+
+
+def electron_tds_tcb_scattering_factor(Z, gsq, ums, eV):
+    """Return Warwick TDS scattering factors in projected-potential units.
+
+    Z is the atomic number, gsq is the squared reciprocal-space coordinate
+    in inverse square angstroms, ums is the mean square displacement in square
+    angstroms, and eV is the accelerating voltage.
+
+    The Thomas, Cleverley and Beanland parameterisation is from
+    https://github.com/WarwickMicroscopy/fprime (CC0-1.0).
+    """
+    # Unit conversion from fprime to the projected-potential convention.
+    h = 6.62607004e-24
+    me = 9.10938356e-31
+    qe = 1.60217662e-19
+
+    svals = np.sqrt(gsq / 4.0)
+    B = 8 * np.pi**2 * ums
+    fe_TDS = interpfprime(svals, B, Z, eV) * np.exp(-2 * np.pi**2 * gsq * ums)
+    fe_TDS *= h**2 / (2 * np.pi * me * qe)  # Convert f'_g to V'_g.
+    return fe_TDS
 
 
 def electron_tds_wk_scattering_factor(Z, gsq, ums, eV, showProgress=True):
